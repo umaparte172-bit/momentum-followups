@@ -31,7 +31,7 @@ Nothing else was sent to any customer. Every other live check was read-only or a
 | Order and selection | Newest leads first. The button picks the newest *active* leads that have had no contact for 72 hours or more (10, 25, 50, 100 or all). | The interface |
 | Limits | You asked for none: no hourly, daily or batch-size cap of the tool's own. The whole selection is queued, one action every few seconds. Momentum's own limits and warnings still apply and stop the queue. | `"enforce_limits": true` brings caps back |
 | First send | No single-test step (removed in 0.15.0 at the account owner's request). Dry run is on by default; a live batch asks for confirmation. | Built in |
-| Texts | Saved text templates only, to the lead's cell number, skipped if the number is marked do-not-text or a text went out in the last 72 hours. | `bridge_adapter.py` |
+| Texts | Saved text templates only, to the lead's cell number, or its home or work number when there is no cell that may be texted; skipped if no number may be texted or a text went out in the last 72 hours. | `bridge_adapter.py` |
 | Call logs | Outbound, not a video call, with the type, result and notes you choose. A call log should record a call you really made. | The dashboard |
 | Confirming an action | One new row, by you, from the last few minutes: an outbound email from the chosen template, a text starting with this message, or a call with this result. Anything else is "uncertain". | `udc.py` |
 

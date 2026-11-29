@@ -137,6 +137,8 @@ def test_ui_select_preview_dryrun_export_and_two_tabs(tmp_path):
             assert sum(r["status"] == "dry-run" for r in rows) == 108
             assert sum(r["status"] == "skipped" for r in rows) == 12
             assert app.ledger.rows() == []
+            page.locator(".nav a[href='#activity']").click()  # results and the export are in Activity
+            expect(page.locator("#export")).to_be_visible()
             with page.expect_download() as download:
                 page.locator("#export").click()
             path = download.value.path()

@@ -24,6 +24,8 @@ jobs:
           bash -n stop-macos.sh
           bash -n check-macos.command
           bash -n install-extension-macos.command
+          bash -n always-on-mac.command
+          bash -n always-on-cloud.sh
       - name: Run the shipped setup script
         run: bash setup-macos.sh
       - name: Setup writes the live configuration from the Momentum address and name
@@ -61,3 +63,44 @@ jobs:
           for i in $(seq 1 20); do curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/ -o /dev/null && break; sleep 1; done
           curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/api/state | head -c 300
           kill %1
+      - name: Always-on background service (installed with always-on-mac.command, run by macOS itself)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          # A fake Momentum (nothing real): the service's own hidden browser is pointed at it.
+          .venv/bin/python -c "
+          import sys, time, threading
+          sys.path.insert(0, '.')
+          from tests.test_always_on import TaskMomentum
+          from tests.test_client_path import serve
+          server = serve(TaskMomentum())
+          open('mock-port.txt', 'w').write(str(server.server_port))
+          threading.Event().wait()
+          " > mock.log 2>&1 &
+          for i in $(seq 1 30); do [ -s mock-port.txt ] && break; sleep 1; done
+          PORT="$(cat mock-port.txt)"
+          # The live configuration for this Mac user, as setup-macos.sh writes it.
+          .venv/bin/python -m momentum.setup_cli --crm demo.udccrm.com --account "Alex Morgan Rivera" --force
+          export MOMENTUM_BROWSER_ARGS="--ignore-certificate-errors '--host-resolver-rules=MAP *.udccrm.com 127.0.0.1:$PORT'"
+          bash always-on-mac.command
+          test -f /Library/LaunchDaemons/com.momentum.autopilot.plist
+          plutil -lint /Library/LaunchDaemons/com.momentum.autopilot.plist
+          sudo launchctl print system/com.momentum.autopilot | head -20
+          state() { curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/api/state || true; }
+          connected() { state | .venv/bin/python -c "import sys, json; d = json.load(sys.stdin); b = d['bridge']; sys.exit(0 if b['connected'] and b['account'] == 'Alex Morgan Rivera' else 1)" 2>/dev/null; }
+          ok=""
+          for i in $(seq 1 120); do if connected; then ok=1; break; fi; sleep 2; done
+          if [ -z "$ok" ]; then echo "::error::The background service did not connect"; tail -50 "$HOME/Library/Logs/momentum-autopilot.log" || true; exit 1; fi
+          echo "Background service is up and connected to Momentum through its own hidden browser"
+          # The dashboard and Autopilot are served by it.
+          curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/ | grep -q 'id="autopilot"'
+          # The usual start script just says where it is (no second copy).
+          bash start-macos.command | grep -q "runs in the background"
+          # macOS restarts it if it stops.
+          sudo pkill -f "momentum.server --always-on" || true
+          sleep 5
+          ok=""
+          for i in $(seq 1 120); do if connected; then ok=1; break; fi; sleep 2; done
+          if [ -z "$ok" ]; then echo "::error::The background service did not come back after it stopped"; tail -50 "$HOME/Library/Logs/momentum-autopilot.log" || true; exit 1; fi
+          echo "It came back by itself"
+          sudo launchctl unload -w /Library/LaunchDaemons/com.momentum.autopilot.plist

@@ -94,6 +94,26 @@ def create_server(app, port=8765):
                 return self.reply(files("momentum").joinpath("index.html").read_text(encoding="utf-8").replace("__TOKEN__", app.token), content_type="text/html; charset=utf-8")
             if parsed.path == "/api/state":
                 return self.reply(app.snapshot())
+            if parsed.path == "/autopilot":
+                # Autopilot is part of the dashboard: an old link (or bookmark) opens it there.
+                self.send_response(303)
+                self.send_header("Location", "/?view=autopilot")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if parsed.path == "/api/autopilot/screen":
+                # An image of the Momentum tab: only for this tool's own page (it knows the session token).
+                if parse_qs(parsed.query).get("token", [""])[0] != app.token:
+                    return self.reply({"error": "Not allowed"}, 403)
+                host = getattr(app, "browser_host", None)
+                if not host:
+                    return self.reply({"error": "No always-on browser is running here"}, 503)
+                try:
+                    return self.reply(host.screen(), content_type="image/jpeg")
+                except ValueError as exc:
+                    return self.reply({"error": str(exc)}, 503)
+            if parsed.path == "/logo.svg":
+                return self.reply(files("momentum").joinpath("logo.svg").read_bytes(), content_type="image/svg+xml")
             assets = {
                 "/assets/bootstrap-icons.min.css": ("assets/bootstrap-icons.min.css", "text/css; charset=utf-8"),
                 "/assets/fonts/bootstrap-icons.woff2": ("assets/fonts/bootstrap-icons.woff2", "font/woff2"),
@@ -181,6 +201,12 @@ def create_server(app, port=8765):
                     result = {"ok": True}
                 elif path == "/api/reconcile":
                     result = app.reconcile(data)
+                elif path.startswith("/api/autopilot/"):
+                    from .remote import autopilot_api
+                    try:
+                        result = autopilot_api(app, path[len("/api/autopilot/"):], data)
+                    except KeyError:
+                        return self.reply({"error": "Not found"}, 404)
                 else:
                     return self.reply({"error": "Not found"}, 404)
                 self.reply(result)
@@ -196,8 +222,33 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--check", action="store_true", help="read-only CRM self-check; never sends email")
+    parser.add_argument("--always-on", action="store_true", help="start the tool's own browser with Momentum Bridge and run Autopilot")
+    parser.add_argument("--headless", action="store_true", help="no browser window (cloud server); sign in through the Autopilot page")
+    parser.add_argument("--remote-port", type=int, default=0, help="also serve the dashboard and the Autopilot page, password-protected, on this port")
+    parser.add_argument("--remote-bind", default="127.0.0.1", help="address for the Autopilot page (keep 127.0.0.1 behind Caddy)")
+    parser.add_argument("--insecure-cookie", action="store_true", help="allow the Autopilot page over plain HTTP (testing only)")
+    parser.add_argument("--public-url", default="", help="the server's own address (https://...), for the reconnect link in alerts")
+    parser.add_argument("--set-password", action="store_true", help="set the Autopilot page password, then exit")
     args = parser.parse_args()
     config = load_settings()
+    if args.set_password:
+        import getpass
+        from .autopilot import Autopilot
+        password = getpass.getpass("New Autopilot page password (at least 10 characters): ")
+        if password != getpass.getpass("Type it again: "):
+            raise SystemExit("The two passwords are different. Nothing was changed.")
+        from .core import Ledger
+        from pathlib import Path
+
+        class _App:  # just enough to reach the settings file
+            pass
+        holder = _App()
+        holder.config = config
+        holder.ledger = Ledger(Path(config["data_dir"]) / "sends.sqlite")
+        Autopilot(holder).set_password(password)
+        holder.ledger.close()
+        print("Password saved.")
+        return
     if args.check:
         from .check import run_check
         from .storage_lock import StorageLock
@@ -221,15 +272,40 @@ def main():
     # Lock before recovery, including when another instance uses a different port.
     from .storage_lock import StorageLock
     with StorageLock(config["data_dir"]):
+        if args.public_url:
+            config["public_url"] = args.public_url
         app = Application(config)
         server = create_server(app, args.port)
         print(f"Momentum follow-ups {VERSION}: http://127.0.0.1:{server.server_port}", flush=True)
         print(f"Configuration and private data: {config['data_dir']}", flush=True)
+        remote = None
+        import threading
+        if args.always_on:
+            from .browser_host import BrowserHost
+            app.browser_host = BrowserHost(config, server.server_port, args.headless)
+            app.browser_host.start()
+            print("Always-on browser started" + (" (no window: sign in on the Autopilot page)" if args.headless else ""), flush=True)
+        app.autopilot.ensure_alert_topic()
+        app.autopilot.start()
+        print(f"Autopilot: http://127.0.0.1:{server.server_port}/?view=autopilot (the Autopilot tab of the dashboard)", flush=True)
+        if args.remote_port:
+            from .remote import create_remote_server
+            if not app.autopilot.settings["remote"].get("password_hash"):
+                raise SystemExit("Set a password for the Autopilot page first: python -m momentum.server --set-password")
+            remote = create_remote_server(app, args.remote_port, args.remote_bind, secure_cookie=not args.insecure_cookie, local_port=server.server_port)
+            threading.Thread(target=remote.serve_forever, daemon=True).start()
+            print(f"Password-protected Autopilot page on {args.remote_bind}:{remote.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             app.stop.set()
         finally:
+            app.autopilot.stop()
+            if remote:
+                remote.shutdown()
+                remote.server_close()
+            if getattr(app, "browser_host", None):
+                app.browser_host.stop()
             server.server_close()
             if app.worker:
                 app.worker.join()

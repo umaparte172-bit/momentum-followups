@@ -13,3 +13,7 @@ include UPDATE-MAC.md
 include HANDOVER.md
 include uv.lock
 recursive-include tests *.py *.pem
+include always-on-cloud.sh
+include always-on-mac.command
+include always-on-windows.ps1
+include ALWAYS-ON.md

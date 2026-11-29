@@ -57,6 +57,7 @@ class Application:
         self.full = None
         self.full_at, self.full_current = None, False
         self.busy = False
+        self.autopilot_using = False  # Autopilot holds Momentum for a short step (see _enter_operation)
         self.job = "Ready"
         self.error = None
         self.active_batch = None
@@ -67,6 +68,8 @@ class Application:
         self.verification_key = "test:v2:" + hashlib.sha256(json.dumps(proven, sort_keys=True).encode()).hexdigest()
         if config.get("crm_profile") == "udc" and config["mode"] == "live":
             self._keep_earlier_tests()
+        from .autopilot import Autopilot
+        self.autopilot = Autopilot(self)
 
     def _keep_earlier_tests(self):
         """Tests passed under an earlier build count if their Contact History entry is by this account."""
@@ -80,8 +83,13 @@ class Application:
                     self.ledger.set_meta(self.verification(channel), value)
 
     def _enter_operation(self):
-        if not self.operation.acquire(False):
-            raise ValueError("Another CRM operation is running")
+        if self.operation.acquire(False):
+            return
+        # Autopilot's own use of Momentum (a report check, one lead's steps) is short: a button pressed meanwhile waits for
+        # it instead of failing. A batch or preview started from the dashboard still blocks a second one at once.
+        if self.autopilot_using and self.operation.acquire(timeout=240):
+            return
+        raise ValueError("Another CRM operation is running")
 
     def load(self, owner):
         self._enter_operation()
@@ -113,6 +121,8 @@ class Application:
                     self.ledger.set_meta("choices:" + key, json.dumps(options[key]))
                 elif self.ledger.get_meta("choices:" + key):
                     options[key] = json.loads(self.ledger.get_meta("choices:" + key))
+            if templates:
+                self.ledger.set_meta("choices:email_templates", json.dumps(templates))  # Autopilot's email list, kept current
             names = {x["id"]: x["name"] for x in leads}
             if self.full and required_owner(self.config) is None:
                 names.update((p["id"], p["name"]) for p in self.full.people if valid_id(p["id"]))
@@ -162,8 +172,14 @@ class Application:
             raise ValueError("Selection contains leads outside the loaded report")
         channel = channel or "email"
         if channel not in CHANNELS:
-            raise ValueError("Choose email, text or call log")
+            raise ValueError("Choose email, text, call log or call task")
         extra = {}
+        if channel == "task":
+            task = self.config.get("task") or {}
+            if not (task.get("type") or "").strip():
+                raise ValueError("Choose the call task type in Autopilot settings first")
+            template, name = "task", "Call task: " + task["type"].strip()
+            return report, ids, template, name, channel, extra
         if channel == "call":
             call = call if isinstance(call, dict) else {}
             options = report.get("call_options") or {}
@@ -227,7 +243,7 @@ class Application:
                                          "exclusion": "Not checked: " + (ended or "the preview was stopped")})
                         continue
                     if lead_id in missing:
-                        what = {"text": "cell number", "call": "phone number", "email": "email"}[channel]
+                        what = {"text": "phone number", "call": "phone number", "task": "phone number", "email": "email"}[channel]
                         messages.append({"id": lead_id, "name": report["names"].get(lead_id, lead_id), "email": "", "channel": channel,
                                          "exclusion": f"The report shows no {what} for this person"})
                         continue
@@ -283,7 +299,7 @@ class Application:
 
     def start_preview(self, owner, ids, template, channel="email", call=None, quick=False, custom=None):
         """Previews in the background: the full list takes over an hour, longer than a browser keeps one request open."""
-        if self.operation.locked():
+        if self.operation.locked() and not self.autopilot_using:
             raise ValueError("Another CRM operation is running")
         job = {"id": secrets.token_urlsafe(16), "done": False, "result": None, "error": None}
         if len(self.preview_jobs) >= 50:
@@ -374,11 +390,38 @@ class Application:
                         self.ledger.recover()
                 self.operation.release()
 
+    def run_single(self, lead_id, name, channel, extra, dry):
+        """One action for one lead, here and now (Autopilot): the same checks and ledger as a dashboard batch.
+        Returns that lead's result row and the batch error, if any."""
+        self._enter_operation()
+        handed_off = False
+        try:
+            status = self.bridge.status()
+            if not dry and self.config.get("connection") in ("bridge", "both") and status["outdated"]:
+                raise ValueError(f"The always-on browser runs an old Momentum Bridge ({status['version'] or 'unknown'}); this build needs {status['expected_version']}")
+            if not dry and self.config["mode"] != "live":
+                raise ValueError("Live sending needs live mode")
+            messages = [{"id": str(lead_id), "name": name, "email": "", "channel": channel, "exclusion": None, "deferred": True}]
+            batch = self.ledger.create_batch(messages, "autopilot:" + channel, dry)
+            self.stop.clear()
+            self.busy, self.error = True, None  # the dashboard keeps showing its own last batch
+            self.job = f"Autopilot: {channel} for {name}"
+            config = {**self.config, **extra, "channel": channel}
+            if channel in ("call", "task"):
+                config["delay_seconds"] = 0
+            handed_off = True
+            self._run(batch, messages, config, dry, False)  # releases the operation lock
+            rows = self.ledger.results(batch)
+            return (rows[0] if rows else {"status": "failed", "detail": self.error or "No result"}), self.error
+        finally:
+            if not handed_off:
+                self.operation.release()
+
     def _direct(self, owner, data):
         report, ids, template, name, channel, extra = self._prepare(owner, data.get("ids"), data.get("template"), data.get("channel") or "email",
                                                                     data.get("call"), data.get("custom"))
         missing = self.full.unreachable(channel) if self.full else set()
-        what = {"text": "cell number", "call": "phone number", "email": "email"}[channel]
+        what = {"text": "phone number", "call": "phone number", "task": "phone number", "email": "email"}[channel]
         messages = [{"id": i, "name": report["names"].get(i, i), "email": "", "channel": channel,
                      "exclusion": f"The report shows no {what} for this person" if i in missing else None, "deferred": i not in missing} for i in ids]
         return {"id": "direct", "template": template, "template_name": name, "channel": channel, "extra": extra, "messages": messages}
@@ -440,7 +483,7 @@ class Application:
                         current["channel"] = config["channel"]
                         if original.get("deferred"):
                             # Not previewed on its own: the recipient and opt-outs were just checked; the message must not be empty.
-                            if not reason and config["channel"] != "call" and not (current.get("body") or "").strip():
+                            if not reason and config["channel"] not in ("call", "task") and not (current.get("body") or "").strip():
                                 reason = "The message came out empty for this person"
                             if not reason and config["channel"] == "email" and not (current.get("subject") or "").strip():
                                 reason = "The email came out without a subject for this person"
@@ -661,13 +704,13 @@ class Application:
             self.operation.release()
 
     def snapshot(self):
-        batches = self.ledger.batches()
+        batches = [b for b in self.ledger.batches() if not str(b.get("template") or "").startswith("autopilot:")][:300]
         batch = self.active_batch or (batches[0]["id"] if batches else None)
         return {"version": VERSION, "busy": self.busy or self.operation.locked(), "login_pending": self.login_pending, "paused": self.pause.is_set(), "job": self.job, "error": self.error,
                 "mode": self.config["mode"], "results": self.ledger.results(batch, SHOWN_ROWS), "result_counts": self.ledger.counts(batch), "batches": batches,
                 "ledger": self.ledger.rows(SHOWN_ROWS), "quota": self.ledger.quota(self.config), "batch": batch,
                 "test_verified": bool(self.ledger.get_meta(self.verification_key)),
-                "tests_done": {c: bool(self.ledger.get_meta(self.verification(c))) for c in CHANNELS},
+                "tests_done": {c: bool(self.ledger.get_meta(self.verification(c))) for c in ("email", "text", "call")},
                 "pacing": {"delay_seconds": self.config["delay_seconds"], "hourly_limit": self.config["hourly_limit"], "daily_limit": self.config["daily_limit"]},
                 "connection": self.config.get("connection", "playwright"),
                 "active_connection": "bridge" if self.config.get("connection") in ("bridge", "both") and self.bridge.connected() else "automation",

@@ -74,7 +74,8 @@ class MomentumUDC(Momentum):
         self.zone = ZoneInfo(config["timezone"])
         # Internal Contact History entries (notes, status changes, alerts) are not contact with the customer.
         self.ignore = re.compile(config.get("ignore_contact_methods") or r"(?!)", re.I)
-        self.report = {}
+        # Report rows Autopilot read minutes ago, so each step's checks see the report's last contact date too.
+        self.report = {str(k): dict(v, fresh=True) for k, v in (config.get("report_rows") or {}).items()}
         self.history_before = []
 
     # --- navigation -------------------------------------------------------------------------
@@ -208,6 +209,13 @@ class MomentumUDC(Momentum):
             return None
         return datetime.strptime(f"{match.group(1)} {match.group(2)}", "%m/%d/%Y %I:%M %p").replace(tzinfo=self.zone)
 
+    def _own_step(self, h):
+        """Autopilot works a new lead in steps (text, then email, then a call task). The Contact History entry an earlier
+        step created (recorded word for word when it was confirmed) is not "contact in the last 72 hours" for the next
+        step. Everything else is: the customer's reply, a call or text by the salesperson, anyone else at the dealership."""
+        own = self.config.get("own_entries") or ()
+        return bool(own) and squash(h["text"]) in {squash(x) for x in own}
+
     def _lead(self, lead_id):
         return self._assemble(lead_id, self._read_lead(lead_id))
 
@@ -228,7 +236,7 @@ class MomentumUDC(Momentum):
         email, opt_out, assigned, history = raw["email"], raw["opt_out"], raw["assigned"], raw["history"]
         now = datetime.now(self.zone)
         row = self.report.get(str(lead_id))
-        contact_rows = [(self._when(h["when"]), h["method"]) for h in history if not self.ignore.search(h["method"])]
+        contact_rows = [(self._when(h["when"]), h["method"]) for h in history if not self.ignore.search(h["method"]) and not self._own_step(h)]
         stamps = [t for t, _ in contact_rows]
         # A contact time that cannot be read might be recent: never treat it as "no contact".
         unreadable = any(t is None for t in stamps)
@@ -241,6 +249,10 @@ class MomentumUDC(Momentum):
         stamps = [t for t in stamps if t and t <= now]
         # No contact in the last 72 hours, per both the report and Contact History.
         report_eligible = bool(stamps and not unreadable and now - max(stamps) >= timedelta(hours=72))
+        if not stamps and not unreadable and row and row.get("fresh") and isinstance(history, list):
+            # Never contacted at all: Contact History has no contact row and the report (read minutes ago, which is how
+            # Autopilot found this lead) has no last contact date. "No contact in 72 hours" is then simply true.
+            report_eligible = True
         newest = max(((t, m) for t, m in contact_rows if t and t <= now), default=None)
         contact_note = None
         if newest:
@@ -253,7 +265,7 @@ class MomentumUDC(Momentum):
         name = (row or {}).get("name") or raw.get("name", "")
         return dict(id=str(lead_id), name=name, email=email, assigned_to=assigned, opt_out=opt_out,
                     report_eligible=report_eligible, recent_email=recent_email, recent_text=recent_text, contact_note=contact_note,
-                    phones=raw.get("phones", []), history_read=isinstance(history, list),
+                    phones=raw.get("phones", []), history_read=isinstance(history, list), scheduled=raw.get("scheduled") or [],
                     first_name=raw.get("first_name", ""), last_name=raw.get("last_name", ""))
 
     # --- composer ---------------------------------------------------------------------------

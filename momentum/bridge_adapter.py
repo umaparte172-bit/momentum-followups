@@ -5,6 +5,7 @@ from datetime import datetime
 
 from .bridge import BridgeError, get_bridge
 from .core import LeadExcluded, eligible, required_owner, fingerprint, personalize
+from . import tasks
 from .udc import MomentumUDC, digits, last_first_to_name, name_to_last_first, squash
 
 
@@ -26,7 +27,10 @@ class MomentumBridge(MomentumUDC):
         self._last_history = []
 
     def __enter__(self):
-        # Bring the Momentum tab forward (hidden tabs are throttled by the browser); best effort.
+        # Bring the Momentum tab forward (hidden tabs are throttled by the browser); best effort. The tool's own
+        # always-on browser is started without that throttling and is never brought to the front.
+        if self.bridge.locked or self.config.get("no_focus"):
+            return self  # (a report read runs in background tabs: nothing to bring forward)
         try:
             if self.bridge.connected():
                 self.bridge.call("focus", timeout=20, on=True)
@@ -36,12 +40,14 @@ class MomentumBridge(MomentumUDC):
 
     def __exit__(self, *args):
         try:
-            if self.bridge.connected():
+            # A report read opens no window of its own, so it never closes one: in a person's own Chrome that could be
+            # the email they are writing in Momentum.
+            if self.bridge.connected() and not self.config.get("no_close"):
                 self.bridge.agent("closeComposer", timeout=20)
         except BridgeError:
             pass
         try:
-            if self.bridge.connected():
+            if self.bridge.connected() and not self.bridge.locked and not self.config.get("no_focus"):
                 self.bridge.call("focus", timeout=20, on=False)
         except BridgeError:
             pass
@@ -59,9 +65,10 @@ class MomentumBridge(MomentumUDC):
             raise RuntimeError("Signed-in account does not match the approved account")
 
     # --- report -----------------------------------------------------------------------------
-    def leads(self):
+    def leads(self, light=False):
         self.account()
-        ask = lambda: self.bridge.call("report", timeout=300, reportId=int(self.config.get("report_id", 1056)), account=self.config["account_name"], sourceColumn=self.config.get("source_column", ""))
+        ask = lambda: self.bridge.call("report", timeout=300, reportId=int(self.config.get("report_id", 1056)), account=self.config["account_name"],
+                                       sourceColumn=self.config.get("source_column", ""), light=light)
         try:
             data = ask()
         except BridgeError as exc:
@@ -89,7 +96,7 @@ class MomentumBridge(MomentumUDC):
         self._last_history = raw["history"]
         return dict(email=(raw["email"] or "").strip(), opt_out=raw["optOut"], assigned=last_first_to_name(raw["assigned"]) if raw["assigned"] else None,
                     name=raw.get("name", ""), history=raw["history"], phones=raw.get("phones", []),
-                    first_name=raw.get("firstName") or "", last_name=raw.get("lastName") or "")
+                    first_name=raw.get("firstName") or "", last_name=raw.get("lastName") or "", scheduled=raw.get("scheduled") or [])
 
     # --- composer ---------------------------------------------------------------------------
     def templates(self, leads):
@@ -125,7 +132,7 @@ class MomentumBridge(MomentumUDC):
             if not lead.get("phones"):
                 continue
             try:
-                if not found["sms_templates"] and any(p["kind"] == "cell" for p in lead["phones"]):
+                if not found["sms_templates"] and lead["phones"]:
                     found["sms_templates"] = self.bridge.agent("openSms")["templates"]
                     self.bridge.agent("closeComposer")
                 if not found["call_options"]:
@@ -143,8 +150,9 @@ class MomentumBridge(MomentumUDC):
 
     @staticmethod
     def _phone_fields(lead, channel, number=None):
-        """The phone the action goes to and whether Momentum marks it do-not-text / do-not-call. Texts go to the cell.
-        A call log uses the first number that may be called (cell, home, work): one do-not-call number does not skip the person."""
+        """The phone the action goes to and whether Momentum marks it do-not-text / do-not-call. Both texts and call logs use
+        the first number Momentum allows, cell first, then home, then work: one do-not-text or do-not-call number does not
+        skip the person while another number may be used."""
         phones = lead.get("phones") or []
         def opt_out(p):
             flags = (p["text"] if channel == "text" else p["call"]).split()
@@ -154,18 +162,50 @@ class MomentumBridge(MomentumUDC):
             chosen = next((p for p in phones if digits(p["phone"]) == digits(number)), None)
         else:
             order = {"cell": 0, "home": 1, "work": 2}
-            usable = sorted((p for p in phones if channel != "text" or p["kind"] == "cell"), key=lambda p: order.get(p["kind"], 9))
-            if channel == "call":
-                usable = sorted(usable, key=lambda p: {False: 0, None: 1, True: 2}[opt_out(p)])
+            usable = sorted(phones, key=lambda p: ({False: 0, None: 1, True: 2}[opt_out(p)], order.get(p["kind"], 9)))
             chosen = usable[0] if usable else None
         if not chosen:
             return {"to": None, "phone_opt_out": None}
         return {"to": chosen["phone"], "phone_opt_out": opt_out(chosen)}
 
+    def _scheduled_new(self, message, before):
+        rows = self.bridge.agent("readLead", str(message["id"])).get("scheduled") or []
+        return tasks.new_task_row(before, rows, message.get("task_label", ""), message.get("body", ""))
+
+    def _save_task(self, message):
+        """Saves the call task, then confirms it by its new row in the lead's Scheduled Follow-up panel."""
+        before = list(getattr(self, "scheduled_before", None) or message.get("scheduled") or [])
+        self.last_attempt = {"message": message, "started": self.send_started, "before": list(self.history_before), "scheduled_before": before}
+        problem = refused = None
+        try:
+            self.bridge.agent("saveTask")
+        except BridgeError as exc:
+            if "Momentum said" in str(exc):
+                refused = exc
+            else:
+                problem = exc
+        deadline = time.monotonic() + (12 if refused else 25)
+        while time.monotonic() < deadline:
+            try:
+                found = self._scheduled_new(message, before)
+            except Exception:
+                found = None
+            if found:
+                return "Call task scheduled: " + found
+            time.sleep(1)
+        if refused:
+            raise MomentumRefused(re.sub(r"^.*?Momentum said:\s*", "", str(refused)) or str(refused))
+        if problem:
+            raise RuntimeError(f"{problem}. No new task was found in Scheduled Follow-up; check the lead before retrying")
+        raise RuntimeError("Task save attempted but a new Scheduled Follow-up entry could not be verified")
+
     def recheck(self, attempt):
         """Looks once more, later, for the Contact History entry of a click that could not be confirmed at the time.
         The entry is matched by its own time (within minutes of the click), so a late look still finds only that one."""
         self.history_before, self.send_started = attempt["before"], attempt["started"]
+        if attempt["message"].get("channel") == "task":
+            found = self._scheduled_new(attempt["message"], attempt.get("scheduled_before") or [])
+            return "Call task scheduled: " + found if found else None
         return self._new_email_entry(self.bridge.agent("readLead", str(attempt["message"]["id"]))["history"], attempt["message"])
 
     def _open(self, fn, lead, *args):
@@ -185,6 +225,60 @@ class MomentumBridge(MomentumUDC):
         account = self.config["account_name"]
         return {"subject": personalize(custom.get("subject", ""), lead, account).strip(), "body": personalize(custom.get("body", ""), lead, account).strip()}
 
+    def _task(self):
+        return self.config.get("task") or {}
+
+    def _task_note(self, lead):
+        note = self._task().get("note", "")
+        try:
+            return personalize(note, lead, self.config["account_name"]).strip()
+        except LeadExcluded:
+            # Momentum has no first name for this person: use the name it shows, or leave the name out.
+            shown = " ".join((lead.get("name") or "").replace(",", " ").split()) or "this customer"
+            import re
+            return re.sub(r"\{[^{}]*\}", shown, note).strip()
+
+    def _inspect_task(self, lead):
+        """Opens Momentum's task screen and fills in a call task for the salesperson. Nothing is saved here."""
+        lead.update(channel="task", **self._phone_fields(lead, "call"))
+        if eligible(lead, required_owner(self.config)):
+            return lead
+        self.scheduled_before = list(lead.get("scheduled") or [])
+        task = self._task()
+        note = self._task_note(lead)
+        opened = self._open("openTask", lead, task.get("button_ids") or [])
+        try:
+            values, expect, label = tasks.plan(opened["fields"], task, self.config["account_name"], self.zone, note)
+        except ValueError as exc:
+            self.bridge.agent("openLead", str(lead["id"]))  # leave nothing half filled in
+            raise LeadExcluded(str(exc), lead)
+        state = self._open("fillTask", lead, values)
+        return self._validate_task(lead, state, expect, label, note)
+
+    def _validate_task(self, lead, state, expect, label, note):
+        wrong = tasks.check(state, expect)
+        if wrong:
+            raise LeadExcluded("The task screen did not take " + ", ".join(wrong), lead)
+        return {**lead, "subject": "Call task: " + label, "body": note, "task_expect": expect, "task_label": label}
+
+    def task_types(self, leads, task):
+        """The task screen's choice lists (read from the first lead where it opens; nothing is saved), so the task type can
+        be picked from Momentum's own list."""
+        for item in leads[:10]:
+            try:
+                self._lead(item["id"])
+                opened = self.bridge.agent("openTask", task.get("button_ids") or [])
+            except (BridgeError, LeadExcluded):
+                continue
+            finally:
+                try:
+                    self.bridge.agent("openLead", str(item["id"]))  # reloading the lead discards the unsaved screen
+                except (BridgeError, LeadExcluded):
+                    pass
+            return [{"name": f["name"], "label": f["label"], "options": [o["name"] for o in f.get("options") or [] if o["id"]]}
+                    for f in opened["fields"] if f["tag"] == "select"]
+        return []
+
     def _inspect_phone(self, lead, channel):
         lead.update(channel=channel, **self._phone_fields(lead, channel))
         if eligible(lead, required_owner(self.config)):
@@ -193,6 +287,16 @@ class MomentumBridge(MomentumUDC):
         if channel == "text":
             custom = self._custom(lead)
             self._open("openSms", lead)
+            # The number the text goes to: the best one this lead has that Momentum's text window offers.
+            offered = self.bridge.agent("smsState")
+            choices = {digits(c) for o in offered.get("toChoices") or [{"value": v, "text": ""} for v in offered.get("toOptions") or []]
+                       for c in (o.get("value"), o.get("text")) if digits(c)}
+            number = self._text_number(lead, choices)
+            if not number:
+                raise LeadExcluded("Momentum's text window offers none of this lead's numbers that may be texted", lead)
+            if digits(number) != digits(offered.get("to")) and digits(number) != digits(offered.get("toText")):
+                self._open("selectSmsTo", lead, number)
+            lead.update(**self._phone_fields(lead, "text", number))
             if custom:
                 state = self._open("fillSms", lead, custom["body"])
                 if squash(state["body"]) != squash(custom["body"]):
@@ -208,11 +312,22 @@ class MomentumBridge(MomentumUDC):
                                                  "result": self.config["call_result_id"], "note": self.config.get("call_note", "")})
         return self._validate_call(lead, state)
 
+    def _text_number(self, lead, offered):
+        """Cell first, then home, then work: the first number that may be texted (not do-not-text) and that Momentum offers."""
+        order = {"cell": 0, "home": 1, "work": 2}
+        for p in sorted(lead.get("phones") or [], key=lambda p: order.get(p["kind"], 9)):
+            flags = (p.get("text") or "").split()
+            if flags and "dont" not in flags and "bad" not in flags and digits(p["phone"]) in offered:
+                return p["phone"]
+        return None
+
     def _validate_sms(self, lead, state):
         sender = name_to_last_first(self.config["account_name"])
         if state["from"] and state["from"] != sender:
             raise LeadExcluded("The text window's sender is not the approved account", lead)
-        lead = {**lead, **self._phone_fields(lead, "text", state["to"])}
+        # Momentum's list may hold the number itself or an id with the number as its text.
+        number = state["to"] if self._phone_fields(lead, "text", state["to"])["to"] else state.get("toText") or state["to"]
+        lead = {**lead, **self._phone_fields(lead, "text", number)}
         if not lead["to"]:
             raise LeadExcluded("The text window's number is not one of this lead's phones", lead)
         if lead["phone_opt_out"] is not False:
@@ -235,6 +350,8 @@ class MomentumBridge(MomentumUDC):
     def inspect(self, lead_id):
         lead = self._lead(lead_id)
         channel = self.config.get("channel", "email")
+        if channel == "task":
+            return self._inspect_task(lead)
         if channel != "email":
             return self._inspect_phone(lead, channel)
         if eligible(lead, required_owner(self.config)):
@@ -268,6 +385,8 @@ class MomentumBridge(MomentumUDC):
                 current = self._validate_sms(message, self.bridge.agent("smsState"))
             elif channel == "call":
                 current = self._validate_call(message, self.bridge.agent("logCallState"))
+            elif channel == "task":
+                current = self._validate_task(message, self.bridge.agent("taskState"), message["task_expect"], message["task_label"], message["body"])
             else:
                 current = self._composer(message)
         except LeadExcluded:
@@ -277,6 +396,8 @@ class MomentumBridge(MomentumUDC):
         if fingerprint({**current, "channel": channel}) != fingerprint(message):
             raise NotSent("The window changed just before sending; nothing was sent")
         self.send_started = datetime.now(self.zone)
+        if channel == "task":
+            return self._save_task(message)
         self.last_attempt = {"message": message, "started": self.send_started, "before": list(self.history_before)}
         problem = None
         refused = None

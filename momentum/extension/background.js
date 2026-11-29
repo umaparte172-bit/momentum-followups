@@ -3,7 +3,8 @@
 const CRM = 'https://*.udccrm.com/';
 const DEFAULT_BASE = 'http://127.0.0.1:8765';
 const AGENT_FUNCTIONS = ['ping', 'openLead', 'readLead', 'openComposer', 'selectTemplate', 'fillComposer', 'composerState', 'sendComposer', 'closeComposer', 'describeScreen', 'dashboardCounts',
-  'openSms', 'selectSmsTemplate', 'fillSms', 'smsState', 'sendSms', 'openLogCall', 'fillLogCall', 'logCallState', 'saveLogCall'];
+  'openSms', 'selectSmsTemplate', 'selectSmsTo', 'fillSms', 'smsState', 'sendSms', 'openLogCall', 'fillLogCall', 'logCallState', 'saveLogCall',
+  'describeActions', 'openTask', 'fillTask', 'taskState', 'saveTask', 'keepSession'];
 let polling = false;
 let lastAccount = '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -64,7 +65,7 @@ async function callAgent(fn, args) {
       window.__momentumAgentUntil = Date.now() + 60000;
       const seen = window.__momentumSeen = window.__momentumSeen || [], before = seen.length;
       try { window.__momentumAgent.arm(); } catch (e) { /* older agent */ }
-      const opening = ['openLead', 'readLead', 'openComposer', 'selectTemplate', 'fillComposer', 'openSms', 'selectSmsTemplate', 'fillSms', 'openLogCall', 'fillLogCall'];
+      const opening = ['openLead', 'readLead', 'openComposer', 'selectTemplate', 'fillComposer', 'openSms', 'selectSmsTemplate', 'selectSmsTo', 'fillSms', 'openLogCall', 'fillLogCall', 'openTask', 'fillTask'];
       try {
         const v = await window.__momentumAgent[name](...params);
         const said = seen.slice(before).filter(Boolean);
@@ -91,31 +92,46 @@ function waitComplete(tabId, ms = 40000) {
 }
 
 // Runs the saved report exactly like the Run button does, reads the result grid and closes the extra tabs.
-async function runReport(reportId, account, sourceColumn) {
+async function runReport(reportId, account, sourceColumn, light) {
   const shell = await shellTab();
   if (!shell) throw new Error('No signed-in Momentum tab is open in this browser. Open Momentum and sign in, then try again.');
   const origin = new URL(shell.url).origin;
   const prompts = origin + '/acrm/servlet/general?cmd=home_report_list&action=displayprompts&reportid=' + encodeURIComponent(reportId);
   const results = origin + '/acrm/servlet/report?cmd=customreportresults&action=display&reportid=prompt_' + encodeURIComponent(reportId);
   const opened = [];
+  // Every tab that opens while the report runs is closed afterwards: one left behind at every check would pile up.
+  const born = id => { if (!opened.includes(id)) opened.push(id); };
+  const onBorn = t => born(t.id);
+  chrome.tabs.onCreated.addListener(onBorn);
   try {
     const page = await chrome.tabs.create({ url: prompts, active: false });
-    opened.push(page.id);
+    born(page.id);
     await waitComplete(page.id);
     const popupPromise = new Promise(resolve => {
-      const timer = setTimeout(() => { chrome.tabs.onCreated.removeListener(listener); resolve(null); }, 6000);
-      const listener = t => { if (t.openerTabId === page.id) { clearTimeout(timer); chrome.tabs.onCreated.removeListener(listener); resolve(t); } };
-      chrome.tabs.onCreated.addListener(listener);
+      let done = false;
+      const finish = t => { if (done) return; done = true; clearTimeout(timer); chrome.tabs.onCreated.removeListener(created); chrome.tabs.onUpdated.removeListener(updated); resolve(t); };
+      const timer = setTimeout(() => finish(null), 6000);
+      // The results open in a new tab or window. Some browsers name another tab as its opener and give its address only
+      // a moment later, so a new tab is recognized by its opener or by its address, whichever comes first.
+      const created = t => { if (t.openerTabId === page.id || /customreportresults/.test(t.pendingUrl || t.url || '')) finish(t); };
+      const updated = (id, info, t) => { if (id !== page.id && opened.includes(id) && /customreportresults/.test(info.url || t.url || '')) finish(t); };
+      chrome.tabs.onCreated.addListener(created);
+      chrome.tabs.onUpdated.addListener(updated);
     });
-    const [{ result: clicked }] = await chrome.scripting.executeScript({ target: { tabId: page.id }, world: 'MAIN', func: () => { const b = [...document.querySelectorAll('input[type=button]')].find(x => x.value === 'Run'); if (!b) return false; b.click(); return true; } });
+    const [{ result: clicked }] = await chrome.scripting.executeScript({ target: { tabId: page.id }, world: 'MAIN', func: () => {
+      // Momentum answers a page of a signed-out session with its sign-in page.
+      const b = [...document.querySelectorAll('input[type=button]')].find(x => x.value === 'Run');
+      if (!b && (/login/i.test(location.pathname) || document.querySelector('input[type=password]'))) return 'signed-out';
+      if (!b) return false; b.click(); return true; } });
+    if (clicked === 'signed-out') throw new Error('No signed-in Momentum tab: Momentum shows its sign-in page');
     if (!clicked) throw new Error('The report Run button was not found');
     let grid = await popupPromise;
     if (!grid) grid = await chrome.tabs.create({ url: results, active: false });
-    opened.push(grid.id);
+    born(grid.id);
     await waitComplete(grid.id, 60000);
     const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: grid.id }, world: 'MAIN', args: [account, sourceColumn || ''],
-      func: async (who, wanted) => {
+      target: { tabId: grid.id }, world: 'MAIN', args: [account, sourceColumn || '', !!light],
+      func: async (who, wanted, light) => {
         const t0 = Date.now();
         while (!(window.Tabulator && Tabulator.findTable && Tabulator.findTable('.tabulator')[0] && document.querySelector('.tabulator-row'))) {
           if (Date.now() - t0 > 120000) return { ok: false, error: 'The report did not finish loading' };
@@ -129,6 +145,12 @@ async function runReport(reportId, account, sourceColumn) {
           still = now.length === all.length && now.length ? still + 1 : 0;
           all = now;
           await new Promise(r => setTimeout(r, 700));
+        }
+        if (light) {
+          // Autopilot's check every few minutes: only this account's rows (about 65,000 rows are not sent each time).
+          const mine = all.filter(r => r['Sales Person 1'] === who)
+            .map(r => ({ id: String(r.personid), name: r['Customer Name'], last: r['Last Contact Date'], action: r['Last Action'], created: r['Prospect Creation Date'], status: r['Sales Status'] }));
+          return { ok: true, value: { rows: mine, total: all.length, light: true } };
         }
         // Column names only. Every column that could hold the lead source is sent; the tool decides which one is used.
         const columns = new Set();
@@ -161,6 +183,7 @@ async function runReport(reportId, account, sourceColumn) {
     if (!result || !result.ok) throw new Error(result ? result.error : 'No report data');
     return result.value;
   } finally {
+    chrome.tabs.onCreated.removeListener(onBorn);
     for (const id of opened) { try { await chrome.tabs.remove(id); } catch (e) { /* already closed */ } }
   }
 }
@@ -191,7 +214,7 @@ async function handle(cmd) {
   if (cmd.name === 'reload') { setTimeout(() => chrome.runtime.reload(), 400); return true; }
   if (cmd.name === 'ping') return { shell: !!(await shellTab()) };
   if (cmd.name === 'agent') return callAgent(cmd.fn, cmd.args);
-  if (cmd.name === 'report') return runReport(cmd.reportId, cmd.account, cmd.sourceColumn);
+  if (cmd.name === 'report') return runReport(cmd.reportId, cmd.account, cmd.sourceColumn, cmd.light);
   throw new Error('Unknown command');
 }
 

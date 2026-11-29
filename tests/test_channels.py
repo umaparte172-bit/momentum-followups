@@ -122,7 +122,7 @@ def test_text_respects_do_not_text_and_missing_cell(tmp_path):
         app.load("owner-optout-0000000")
         preview = app.preview("owner-optout-0000000", ["1", "2"], "5430", "text")
         reasons = {m["name"]: m["exclusion"] for m in preview["messages"]}
-        assert "do-not-text" in reasons["Opted Out"] and reasons["No Phone"] == "No cell number on file to text"
+        assert "do-not-text" in reasons["Opted Out"] and reasons["No Phone"] == "No phone number on file to text"
     finally:
         browser.running = False
         app.ledger.close()

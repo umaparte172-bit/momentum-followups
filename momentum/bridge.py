@@ -46,6 +46,7 @@ class Bridge:
         self.results = {}
         self.timings = collections.deque(maxlen=30)
         self.stopped = False
+        self.locked = False  # the tool's own always-on browser is paired: no other browser may take its place
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -67,10 +68,23 @@ class Bridge:
         with self.cond:
             if self.token and self.origin == origin:
                 return self.token
+            if self.locked:
+                raise PermissionError("This tool works through its own always-on browser")
             if not self.pairing_open():
                 raise PermissionError("Click Sign in to CRM in the tool to pair this browser")
             self.origin, self.token = origin, secrets.token_urlsafe(32)
             self._save()
+            return self.token
+
+    def pair(self, origin):
+        """The tool's own always-on browser: paired directly, replacing any earlier pairing."""
+        if not origin or not origin.startswith("chrome-extension://"):
+            raise PermissionError("Only the Momentum Bridge extension may connect")
+        with self.cond:
+            if self.origin != origin or not self.token:
+                self.origin, self.token = origin, secrets.token_urlsafe(32)
+                self._save()
+            self.locked = True
             return self.token
 
     def _save(self):

@@ -46,8 +46,10 @@ class RealisticMomentum(MockMomentum):
                 lead["flaky"] -= 1  # fails this many times, then opens normally
             return "<!doctype html><p>An error occurred. Please try again.</p>"
         if url.path.endswith("/customer"):
-            home = (f"<div class=input-item><input id='custView.homePhone.phone' value='{lead['home']}'><button class='{lead['home_call']}'>c</button></div>"
-                    if lead["home"] else "")
+            home = "".join(
+                f"<div class=input-item><input id='custView.{kind}Phone.phone' value='{lead[kind]}'><button class='{lead.get(kind + '_call', 'preferred call off good')}'>c</button>"
+                + (f"<button class='{lead[kind + '_text']}'>t</button>" if lead.get(kind + "_text") else "") + "</div>"
+                for kind in ("home", "work") if lead.get(kind))
             warn = "<script>alert('This customer asked not to be contacted')</script>" if lead.get("open_alert") else ""
             return (f"<!doctype html>{warn}<div>{html.escape(lead['name'])}</div><input id='custView.firstName' value='{lead['first']}'><input id='custView.lastName' value='{lead['last']}'>"
                     f"<input id=display_emailaddress value='{lead['email']}'><button class='preferred email {lead['optout']}'>e</button>"
@@ -75,7 +77,7 @@ class RealisticMomentum(MockMomentum):
                     "<script>window.FroalaEditor={INSTANCES:[{el:document.querySelector('.fr-element'),html:{set(h){this.el.innerHTML=h}},undo:{saveStep(){}}}]};"
                     "FroalaEditor.INSTANCES[0].html.el=FroalaEditor.INSTANCES[0].el;</script>")
         if url.path == "/sms" and request.method == "POST":
-            self.record_body(cid, "text", "", form["emailBody"])
+            self.record_body(cid, "text", form.get("to_number", ""), form["emailBody"])
             self.record(cid, "Text Message (SMS) Outbound", "Template: " + form["template_name"] if form["template_name"] != "-" else form["emailBody"])
             return done
         refused = ""

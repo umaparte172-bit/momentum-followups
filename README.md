@@ -4,12 +4,14 @@ This is a small tool that works your follow-up list for you, one lead at a time,
 
 **If you're the dealership user, start with `CLIENT-GUIDE.md`.** It walks you through the Mac setup, your first send and everyday use. `HANDOVER.md` tells you what's been delivered, which calls I made where the brief was silent, and the one test email that's already been sent. This README is the technical reference for whoever maintains it.
 
+**Always-on (Autopilot):** the tool can also run on its own, on a cloud server or a PC that stays on. In that mode it checks the report every few minutes, and every lead that is new to it gets a text, then an email, then a call task. This is the one mode where it acts without someone pressing Run each time. Setup and use are in `ALWAYS-ON.md`; what was built and what still needs a live check are in `ALWAYS-ON-PLAN.md`.
+
 ## What it does
 
 - Pulls the **FR - No Contact > 72 Hours** report. **My leads** are the ones where you're Sales Person 1, and the only ones that can be emailed, texted or logged. **Full report** shows everyone in it, to view and search only, with filters for one or several lead sources; it is kept in memory and is gone when the tool stops.
 - Shows each lead with how long ago it was created and last contacted, newest first.
 - Shows that the list matches the report: the number of leads, the report rows for you, and the rows in the whole report.
-- Three actions: **Send email** (saved email template), **Send text** (saved text template, to the lead's cell) and **Log call** (call type, result and a call note, which Momentum requires). Emails and texts can use your own message with placeholders such as `{customer_first_name}`, and can be saved as your own templates. Preview is optional.
+- Three actions: **Send email** (saved email template), **Send text** (saved text template, to the lead's cell, else its home or work number) and **Log call** (call type, result and a call note, which Momentum requires). Emails and texts can use your own message with placeholders such as `{customer_first_name}`, and can be saved as your own templates. Preview is optional.
 - Rechecks each lead right before acting, and skips it if anything has changed.
 - Keeps a permanent record of what's been done, so the same action never happens twice for a lead, even after a restart.
 - Queues the whole selection with no hourly, daily or batch-size cap of its own, a few seconds apart (`"enforce_limits": true` brings caps back).
@@ -77,7 +79,7 @@ The settings you're most likely to change: `account_name` (must match the name M
 | Rule | What the tool does |
 |---|---|
 | Whose leads | Anyone in the report (build 0.13.0 and later, at the account owner's request), through Momentum's own screens and permissions. A lead Momentum does not allow is skipped with that reason. `"lead_scope": "mine"` in the config puts the Sales Person 1 restriction back. |
-| Opt-outs | Email: skips a lead if Momentum marks its email as opted out or bad, on the lead page or on the email screen. Text and call: skips a number marked do-not-text or do-not-call (the `dont`/`bad` flags on the lead page), and leads with no phone. Texts go to the cell number only. |
+| Opt-outs | Email: skips a lead if Momentum marks its email as opted out or bad, on the lead page or on the email screen. Text and call: skips a number marked do-not-text or do-not-call (the `dont`/`bad` flags on the lead page), and leads with no phone. Texts go to the first number that may be texted: cell, then home, then work. |
 | Contact in the last 72 hours | Calls, texts, emails, visits and appointments count. Notes, status changes, alerts and reminders don't (change this with `ignore_contact_methods`). Future-dated tasks never count. A contact time it can't read counts as a *recent* contact, so the lead is skipped. |
 | Email in the last 72 hours | Skips the lead. |
 | Duplicates | The same action for the same person is possible again 72 hours after it was done. Before that, and for any uncertain send, it stays blocked, even after a restart. `"repeat_after_hours": 0` makes it once only, for good. |

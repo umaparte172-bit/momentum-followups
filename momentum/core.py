@@ -18,7 +18,7 @@ class LeadExcluded(RuntimeError):
         self.reason, self.lead = reason, lead
 
 
-CHANNELS = ("email", "text", "call")
+CHANNELS = ("email", "text", "call", "task")
 
 
 def send_key(message):
@@ -26,6 +26,8 @@ def send_key(message):
     channel = message.get("channel", "email")
     if channel == "email":
         return message["id"], message["email"].strip().lower()
+    if channel == "task":
+        return f"{message['id']}:task", f"task:{message['id']}"  # one per person, even when relatives share a phone
     return f"{message['id']}:{channel}", f"{channel}:{message.get('to') or message['id']}"
 
 
@@ -38,6 +40,21 @@ def eligible(lead, account):
     if account is not None and lead.get("assigned_to") != account:
         return "Lead is not assigned to the current user"
     channel = lead.get("channel", "email")
+    if channel == "task":
+        # A call task plans a call for the salesperson; it contacts nobody, but a do-not-call customer gets none.
+        if lead.get("history_read") is False:
+            return "No contact history could be read for this lead"
+        if lead.get("report_eligible") is not True:
+            # The customer replied, or someone at the dealership was in touch: no call task is planned on top of that.
+            note = lead.get("contact_note")
+            return f"Contacted within the last 72 hours ({note})" if note else "No contact history could be read for this lead"
+        if not lead.get("to"):
+            return lead.get("no_phone_reason") or "No phone number on file to call"
+        if lead.get("phone_opt_out") is True:
+            return "The CRM marks this phone number as do-not-call"
+        if lead.get("phone_opt_out") is not False:
+            return "The do-not-call status could not be read"
+        return None
     if channel == "call":
         # A call log records a call that was made, so recent contact does not hold it back. Do-not-call still does.
         if lead.get("history_read") is False:
@@ -54,7 +71,7 @@ def eligible(lead, account):
             note = lead.get("contact_note")
             return f"Contacted within the last 72 hours ({note})" if note else "No contact history could be read for this lead"
         if not lead.get("to"):
-            return "No cell number on file to text" if channel == "text" else "No phone number on file"
+            return "No phone number on file to text" if channel == "text" else "No phone number on file"
         if lead.get("phone_opt_out") is True:
             return "The CRM marks this phone number as do-not-" + ("text" if channel == "text" else "call")
         if lead.get("phone_opt_out") is not False:

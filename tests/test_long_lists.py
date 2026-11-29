@@ -165,7 +165,14 @@ def test_reachability_comes_from_the_report_and_unknown_is_not_no():
         return [str(i), f"P{i}", "Me", "", "", "", "Active", [], reach]
     r = FullReport([row(1, "cp"), row(2, "p"), row(3, ""), row(4, "e")], "Me", "America/Los_Angeles", {"contacts": {"text": True, "call": True, "email": False}})
     ids = lambda reach: sorted(p["id"] for p in r.search(reach=reach)["rows"])
-    assert ids("text") == ["1"] and ids("call") == ["1", "2"] and ids("email") == ["1", "2", "3", "4"]  # no email column: not filtered
-    assert r.unreachable("text") == {"2", "3", "4"} and r.unreachable("email") == set() and r.search()["contacts"] == ["call", "text"]
+    assert ids("text") == ["1", "2"] and ids("call") == ["1", "2"] and ids("email") == ["1", "2", "3", "4"]  # no email column: not filtered
+    assert r.unreachable("text") == {"3", "4"} and r.unreachable("email") == set() and r.search()["contacts"] == ["call", "text"]
+    # Momentum's report has the cell number ("Call Phone") but no home or work number: an empty cell is not "no phone".
+    cell_only = FullReport([row(1, "cp"), row(2, "")], "Me", "America/Los_Angeles",
+                           {"contacts": {"text": True, "call": True, "email": False}, "columns": ["Customer Name", "Call Phone"]})
+    assert cell_only.unreachable("text") == set() and cell_only.unreachable("call") == set()
+    full = FullReport([row(1, "cp"), row(2, "")], "Me", "America/Los_Angeles",
+                      {"contacts": {"text": True, "call": True}, "columns": ["Call Phone", "Home Phone", "Work Phone"]})
+    assert full.unreachable("text") == {"2"}
     old = FullReport([row(1, "")[:8]], "Me", "America/Los_Angeles", {})
     assert old.search(reach="text")["matches"] == 1 and old.unreachable("call") == set()

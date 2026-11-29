@@ -36,7 +36,7 @@ To keep it, type a **Template name** and click **Save as my template**. It then 
 
 ## Long lists
 
-In **Full report**, filter by lead source and by **Has a cell number** (texts) or **Has a phone number** (call logs), then **Select all matching**, and send. If you preview a list of more than 25 people, **Quick start** shows a sample of 10; untick it to preview everyone. A long run waits out a short internet or Momentum outage.
+In **Full report**, filter by lead source and by **Has a phone number** (texts and call logs), then **Select all matching**, and send. If you preview a list of more than 25 people, **Quick start** shows a sample of 10; untick it to preview everyone. A long run waits out a short internet or Momentum outage.
 
 ## Day to day
 
@@ -57,7 +57,7 @@ Don't be surprised if lots of leads get skipped for emails and texts: the rest h
 | Rule | What it does |
 |---|---|
 | Whose leads | Anyone in the report (build 0.13.0 and later, at the account owner's request), through Momentum's own screens and permissions. A lead Momentum does not allow is skipped with that reason. `"lead_scope": "mine"` in the config puts the Sales Person 1 restriction back. |
-| Opt-outs | Emails: skips any lead Momentum marks as opted out or bad email, on the lead page or on the email screen. Texts and calls: skips a number Momentum marks as do-not-text or do-not-call, and a lead with no phone. Texts only go to a cell number. |
+| Opt-outs | Emails: skips any lead Momentum marks as opted out or bad email, on the lead page or on the email screen. Texts and calls: skips a number Momentum marks as do-not-text or do-not-call, and a lead with no phone. Texts go to the cell number, or to the home or work number when there is no cell number that may be texted. |
 | "No contact for 72 hours" | Calls, texts, emails, visits and appointments count. **Notes, status changes, alerts and reminders don't.** Tasks set for the future never count. If it can't read a contact date, it plays safe and skips the lead. |
 | Recent email or text | Skips a lead that already got an email (or, for texts, a text) in the last 72 hours. Call logs are not held back by recent contact. |
 | Repeats | The same action for the same person is possible again 72 hours after it was done. Before that, and for any uncertain send, it stays blocked, even after a restart. `"repeat_after_hours": 0` makes it once only, for good. |

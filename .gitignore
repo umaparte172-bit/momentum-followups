@@ -19,3 +19,7 @@ PRIVATE-NOTES.md
 
 # Names customers: sent to the client privately, never published
 .client-messages/
+
+# made by the macOS check (a fake Momentum for the background service)
+mock-port.txt
+mock.log

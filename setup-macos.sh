@@ -6,7 +6,13 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newer is required"'
-# An older copy that is still running would keep serving the old build.
+# An older copy that is still running would keep serving the old build. The background service (always-on) is paused
+# for the update and started again at the end, on the new build.
+DAEMON=/Library/LaunchDaemons/com.momentum.autopilot.plist
+if [ -f "$DAEMON" ]; then
+  echo "Pausing the background service for the update (macOS may ask for your Mac password):"
+  sudo launchctl unload "$DAEMON" || true
+fi
 bash stop-macos.sh
 # Files left over from an earlier build must not end up in this one.
 rm -rf build momentum_followups.egg-info
@@ -41,3 +47,7 @@ echo
 .venv/bin/python -c 'import momentum; from momentum.bridge import expected_version; print("Installed build", momentum.VERSION, "with Momentum Bridge", expected_version())'
 echo "Next: in chrome://extensions click the reload arrow on Momentum Bridge (first install: Developer mode, Load unpacked,"
 echo "folder ~/MomentumBridge-extension), reload your Momentum tab, then run: bash start-macos.command"
+if [ -f "$DAEMON" ]; then
+  sudo launchctl load -w "$DAEMON"
+  echo "The background service is running again, on this build."
+fi

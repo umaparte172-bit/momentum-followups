@@ -92,7 +92,8 @@ class MockMomentum:
             self.record(cid, "Text Message (SMS) Outbound", "Template: " + form["template_name"] if form["template_name"] != "-" else form["emailBody"])
             return done
         if url.path == "/sms":
-            return (f"<form method=post action='/sms?cid={cid}' onsubmit=\"template_name.value=smsTemplate.selectedOptions[0].text\"><input type=hidden name=template_name><select id=deliveredFrom><option selected>{SENDER}</option></select><select id=deliverTo><option selected>{lead['cell']}</option></select>"
+            numbers = "".join(f"<option value='{lead[k]}'>{lead[k]} - {k.title()}</option>" for k in ("cell", "home", "work") if lead.get(k))
+            return (f"<form method=post action='/sms?cid={cid}' onsubmit=\"template_name.value=smsTemplate.selectedOptions[0].text;to_number.value=deliverTo.value\"><input type=hidden name=template_name><input type=hidden name=to_number><select id=deliveredFrom><option selected>{SENDER}</option></select><select id=deliverTo>{numbers}</select>"
                     f"<select id=smsTemplate onchange=\"emailBody.value='Hi {lead['name']}, this is Alex at Sample Motors.'\"><option value=''>-</option><option value=X1>Ace Text</option></select>"
                     "<textarea name=emailBody></textarea><button type=submit>Send</button></form>")
         if url.path == "/call" and request.method == "POST":
@@ -224,7 +225,7 @@ def act(page, ids, channel="email", dry=False, test=False, preview=True):
 def test_the_clients_exact_steps_send_through_the_real_extension(desk):
     page, app, crm = desk
     assert page.locator(".lead").count() == 8  # every report row for this account, none of anybody else's
-    assert page.locator("#bridge-old").is_hidden() and "extension 1.16.1" in page.locator("#build").inner_text()
+    assert page.locator("#bridge-old").is_hidden() and "extension 1.17.0" in page.locator("#build").inner_text()
     assert act(page, ["1"], dry=True) == {"1": "dry-run"} and crm.sent == []
     # No single test first, and no preview needed: straight from the selection to the batch.
     assert act(page, ["1"], preview=False) == {"1": "sent"} and crm.sent == [("1", "Email Outbound")]

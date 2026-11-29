@@ -3,13 +3,14 @@
 It is kept in memory (never written to disk). With lead_scope "all" anyone in it can be selected; with "mine" only the
 account owner's own leads can. Either way every lead is opened and checked in Momentum before anything is done.
 """
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 MAX_PAGE = 200
 NO_SOURCE = "(No source)"
 NO_PERSON = "(No salesperson)"
-REACH = {"text": "c", "call": "p", "email": "e"}
+REACH = {"text": "p", "call": "p", "email": "e"}
 # Most specific first. A column that is empty for everyone is passed over.
 SOURCE_NAMES = ("lead source", "prospect source", "source", "lead source name", "source name", "ad source", "marketing source", "lead provider", "provider")
 
@@ -42,6 +43,14 @@ class FullReport:
         self.columns, self.momentum_total = sorted(meta.get("columns") or [], key=str.lower), meta.get("momentumTotal")
         # What the report can tell about reaching someone; a column it does not have is unknown, never "no".
         self.contacts = {k: True for k, v in (meta.get("contacts") or {}).items() if v and k in REACH}
+        # Texts and call logs may use the cell, home or work number. Momentum's report has a cell column ("Call Phone");
+        # unless it also lists home and work numbers, an empty cell is not "no phone", so nobody is skipped for it here:
+        # the lead page, which shows every number, decides.
+        if self.columns:
+            names = {c.strip().lower() for c in self.columns}
+            if not any(re.fullmatch(r"home( phone)?", c) for c in names) or not any(re.fullmatch(r"work( phone)?", c) for c in names):
+                self.contacts.pop("text", None)
+                self.contacts.pop("call", None)
         spelling = {}  # "KBB" and "kbb " are one source, shown as first seen
         self.account, self.zone = account, ZoneInfo(timezone)
         self.rows, people = len(rows), {}
