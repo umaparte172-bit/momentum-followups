@@ -87,9 +87,11 @@ jobs:
           if [ -z "$ok" ]; then echo "::error::The background service did not connect"; tail -50 "$HOME/Library/Logs/momentum-autopilot.log" || true; exit 1; fi
           echo "Background service is up and connected to Momentum through its own hidden browser"
           # The dashboard and Autopilot are served by it.
-          curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/ | grep -q 'id="autopilot"'
+          curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/ -o dashboard.html
+          grep -q 'id="autopilot"' dashboard.html
           # The usual start script just says where it is (no second copy).
-          bash start-macos.command | grep -q "runs in the background"
+          bash start-macos.command > start.txt
+          grep -q "runs in the background" start.txt
           # macOS restarts it if it stops.
           sudo pkill -f "momentum.server --always-on" || true
           sleep 5
