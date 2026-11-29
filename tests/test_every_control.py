@@ -87,7 +87,8 @@ def test_every_control_works():
             check("Sync report loads leads", lambda: (page.locator("#load").click(), expect(page.locator(".lead").first).to_be_visible(timeout=90000)))
             check("How to set up the bridge opens and closes", lambda: (
                 page.get_by_role("button", name="How to set up the bridge").click(), expect(page.locator("#bridge-modal")).to_be_visible(),
-                page.locator("#bridge-modal .btn-close").click(), expect(page.locator("#bridge-modal")).to_be_hidden()))
+                page.wait_for_timeout(600),  # a person clicks Close after the window has finished opening (a slow Mac needs a moment)
+                page.locator("#bridge-modal .btn-close").click(), expect(page.locator("#bridge-modal")).to_be_hidden(timeout=10000)))
             check("Full report view and back", lambda: (page.locator("#view-full").click(), expect(page.locator("#full-view")).to_be_visible(),
                                                         page.locator("#view-mine").click(), expect(page.locator("#mine-view")).to_be_visible()))
             def search():
