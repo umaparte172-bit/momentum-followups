@@ -68,17 +68,11 @@ jobs:
         run: |
           set -euo pipefail
           # A fake Momentum (nothing real): the service's own hidden browser is pointed at it.
-          .venv/bin/python -c "
-          import sys, time, threading
-          sys.path.insert(0, '.')
-          from tests.test_always_on import TaskMomentum
-          from tests.test_client_path import serve
-          server = serve(TaskMomentum())
-          open('mock-port.txt', 'w').write(str(server.server_port))
-          threading.Event().wait()
-          " > mock.log 2>&1 &
-          for i in $(seq 1 30); do [ -s mock-port.txt ] && break; sleep 1; done
+          .venv/bin/python tests/fake_momentum.py mock-port.txt > mock.log 2>&1 &
+          for i in $(seq 1 120); do [ -s mock-port.txt ] && break; sleep 1; done
+          if [ ! -s mock-port.txt ]; then echo "::error::The fake Momentum did not start"; cat mock.log; exit 1; fi
           PORT="$(cat mock-port.txt)"
+          echo "Fake Momentum on port $PORT"
           # The live configuration for this Mac user, as setup-macos.sh writes it.
           .venv/bin/python -m momentum.setup_cli --crm demo.udccrm.com --account "Alex Morgan Rivera" --force
           export MOMENTUM_BROWSER_ARGS="--ignore-certificate-errors '--host-resolver-rules=MAP *.udccrm.com 127.0.0.1:$PORT'"
