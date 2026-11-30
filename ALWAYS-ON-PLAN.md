@@ -8,7 +8,7 @@ Goal: a server (cloud or local PC) that checks "No Contact > 72 Hours" every few
 - **Current method only.** Autopilot works through the Momentum Bridge extension in a browser that the user signs into. The tool never logs in by itself and never stores the Momentum password.
 - **The login needs a code**, so only a person can start a session.
 
-## Built (0.17.0, extension 1.17.0)
+## Built (0.17.0, extension 1.17.1)
 
 | Part | Where |
 |---|---|

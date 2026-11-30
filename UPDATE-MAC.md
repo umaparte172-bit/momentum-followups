@@ -20,7 +20,7 @@ bash setup-macos.sh
 
 It must end with:
 
-> Installed build 0.17.0 with Momentum Bridge 1.17.0
+> Installed build 0.17.0 with Momentum Bridge 1.17.1
 
 and, above that, *Configuration is ready for live sending.* If it asks for your Momentum address and name instead, your old settings could not send; type them and it makes new ones (the old file is kept as a backup).
 
@@ -29,7 +29,7 @@ If you set up the background service (`always-on-mac.command`), the script asks 
 ## 4. Reload the extension in Chrome
 
 1. Open `chrome://extensions`.
-2. On **Momentum Bridge**, click the round reload arrow. It must say **1.17.0**.
+2. On **Momentum Bridge**, click the round reload arrow. It must say **1.17.1**.
 3. Still an older number? Click **Remove**, then **Load unpacked** and choose the `MomentumBridge-extension` folder in your home folder.
 4. Reload your Momentum tab (Cmd+R).
 
@@ -41,7 +41,7 @@ In the same Terminal window:
 bash start-macos.command
 ```
 
-In the dashboard, click **Sign in to CRM**. The bottom of the page must say **Build 0.17.0 · extension 1.17.0**. If a yellow bar says Chrome is running an old Momentum Bridge, click **Reload extension** in it, or repeat step 4.
+In the dashboard, click **Sign in to CRM**. The bottom of the page must say **Build 0.17.0 · extension 1.17.1**. If a yellow bar says Chrome is running an old Momentum Bridge, click **Reload extension** in it, or repeat step 4.
 
 ## 6. What's new
 

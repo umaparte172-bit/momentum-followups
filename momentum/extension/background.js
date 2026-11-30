@@ -26,13 +26,48 @@ async function hello(base) {
 
 async function crmTabs() { return chrome.tabs.query({ url: CRM + '*' }); }
 
+// The tab that last showed the signed-in Momentum, and when: it can be brought back by itself (see recoverShell).
+let lastShell = { id: null, at: 0 };
+const recoveryTried = new Set();
+
 async function shellTab() {
   for (const t of await crmTabs()) {
     try {
       const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: t.id }, world: 'MAIN', func: () => !!document.getElementById('main_iframe') && !!document.getElementById('username') });
-      if (result) return t;
+      if (result) { lastShell = { id: t.id, at: Date.now() }; recoveryTried.delete(t.id); return t; }
     } catch (e) { /* tab not scriptable */ }
   }
+  return null;
+}
+
+// The signed-in Momentum tab can end up on Momentum's sign-in page, or on a Chrome error page, while the session is
+// still alive: Chrome reloads a tab whose page crashed (for example when the computer runs short of memory), and a
+// reload goes back to the address Momentum was signed in from. Opening Momentum's home page again in that tab brings
+// the signed-in Momentum back; if the session really ended, Momentum just shows its sign-in page again. Nothing is
+// typed (no password, no code). Only the tab that was the signed-in Momentum in the last 30 minutes, once per loss,
+// and never while someone is typing in it.
+const HOME_PATH = '/acrm/servlet/general?cmd=home';
+async function recoverShell() {
+  const id = lastShell.id;
+  if (id == null || recoveryTried.has(id) || Date.now() - lastShell.at > 30 * 60000) return null;
+  let tab;
+  try { tab = await chrome.tabs.get(id); } catch (e) { return null; }  // closed: nothing to bring back
+  if (!/^https:\/\/[^/]+\.udccrm\.com\//.test(tab.url || '')) return null;  // the person took this tab elsewhere
+  let state = { signIn: false, typing: false };
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: id }, func: () => {
+      const a = document.activeElement;
+      return { signIn: /login/i.test(location.pathname) || !!document.querySelector('input[type=password]'),
+               typing: [...document.querySelectorAll('input[type=password]')].some(i => i.value) || !!(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.value) };
+    } });
+    state = result || state;
+  } catch (e) { state = { signIn: true, typing: false }; }  // a Chrome error page cannot be scripted
+  if (!state.signIn || state.typing) return null;
+  recoveryTried.add(id);
+  await chrome.tabs.update(id, { url: new URL(tab.url).origin + HOME_PATH });
+  await sleep(500);
+  await waitComplete(id).catch(() => {});
+  for (let i = 0; i < 20; i++) { const t = await shellTab(); if (t) return t; await sleep(500); }
   return null;
 }
 
@@ -42,7 +77,8 @@ async function ensureGuard(tab) {
   const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func: () => !!window.__momentumGuard });
   if (result || Date.now() - (guardReloads[tab.id] || 0) < 600000) return tab;
   guardReloads[tab.id] = Date.now();
-  await chrome.tabs.reload(tab.id);
+  // Momentum's home page, not a plain reload: a reload of the address Momentum was signed in from shows its sign-in page.
+  await chrome.tabs.update(tab.id, { url: new URL(tab.url).origin + HOME_PATH });
   await sleep(500);
   await waitComplete(tab.id).catch(() => {});
   for (let i = 0; i < 40; i++) { const t = await shellTab(); if (t) return t; await sleep(500); }
@@ -51,7 +87,7 @@ async function ensureGuard(tab) {
 
 async function callAgent(fn, args) {
   if (!AGENT_FUNCTIONS.includes(fn)) throw new Error('Unknown action');
-  let tab = await shellTab();
+  let tab = await shellTab() || await recoverShell();
   if (!tab) throw new Error('No signed-in Momentum tab is open in this browser. Open Momentum and sign in, then try again.');
   // Chrome's Memory Saver may put a background tab to sleep in the middle of a long batch: never this one.
   if (tab.autoDiscardable !== false) { try { await chrome.tabs.update(tab.id, { autoDiscardable: false }); } catch (e) { /* older Chrome */ } }
@@ -91,9 +127,20 @@ function waitComplete(tabId, ms = 40000) {
   });
 }
 
+// A report tab that came up as Chrome's error page (a page that failed to load: a network blip, or a computer short of
+// memory) is loaded once more before the read gives up. These tabs only read; nothing is sent from them.
+async function loaded(tabId, ms) {
+  await waitComplete(tabId, ms);
+  try { await chrome.scripting.executeScript({ target: { tabId }, func: () => true }); return; }
+  catch (e) { if (!/error page/i.test(String(e && e.message || e))) return; }
+  await chrome.tabs.reload(tabId);
+  await sleep(500);
+  await waitComplete(tabId, ms);
+}
+
 // Runs the saved report exactly like the Run button does, reads the result grid and closes the extra tabs.
 async function runReport(reportId, account, sourceColumn, light) {
-  const shell = await shellTab();
+  const shell = await shellTab() || await recoverShell();
   if (!shell) throw new Error('No signed-in Momentum tab is open in this browser. Open Momentum and sign in, then try again.');
   const origin = new URL(shell.url).origin;
   const prompts = origin + '/acrm/servlet/general?cmd=home_report_list&action=displayprompts&reportid=' + encodeURIComponent(reportId);
@@ -106,7 +153,7 @@ async function runReport(reportId, account, sourceColumn, light) {
   try {
     const page = await chrome.tabs.create({ url: prompts, active: false });
     born(page.id);
-    await waitComplete(page.id);
+    await loaded(page.id);
     const popupPromise = new Promise(resolve => {
       let done = false;
       const finish = t => { if (done) return; done = true; clearTimeout(timer); chrome.tabs.onCreated.removeListener(created); chrome.tabs.onUpdated.removeListener(updated); resolve(t); };
@@ -128,7 +175,7 @@ async function runReport(reportId, account, sourceColumn, light) {
     let grid = await popupPromise;
     if (!grid) grid = await chrome.tabs.create({ url: results, active: false });
     born(grid.id);
-    await waitComplete(grid.id, 60000);
+    await loaded(grid.id, 60000);
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: grid.id }, world: 'MAIN', args: [account, sourceColumn || '', !!light],
       func: async (who, wanted, light) => {

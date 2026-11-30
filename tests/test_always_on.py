@@ -52,6 +52,9 @@ class TaskMomentum(RealisticMomentum):
         form = {k: v[0] for k, v in parse_qs(request.post_data or "", keep_blank_values=True).items()}
         cid = query.get("cid", "")
         lead = self.leads.get(cid)
+        if url.path.endswith("/servlet/login"):
+            # Momentum's sign-in address shows the sign-in form, also while the session is still alive.
+            return "<!doctype html><form action='/acrm/servlet/login'><input name=username id=login_user><input type=password name=password></form>"
         if self.signed_out and (url.path.endswith("/customer") or "cmd=home_report_list" in url.query):
             return "<!doctype html><form action='/acrm/servlet/login'><input name=username><input type=password name=password></form>"
         if url.path.endswith("/customer") and lead.get("portal_password"):

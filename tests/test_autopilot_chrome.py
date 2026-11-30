@@ -95,3 +95,30 @@ def test_chrome_closed_means_waiting_never_another_browser(own_chrome):
         time.sleep(1)
     assert pilot.state == "signed_out", (pilot.state, pilot.detail)
     assert "Chrome" in pilot.detail and "Executable" not in pilot.detail, "it says where to sign in, and never starts another browser"
+
+
+def test_a_momentum_tab_reloaded_onto_the_sign_in_page_comes_back_by_itself(own_chrome):
+    """Chrome reloads a crashed tab at the address Momentum was signed in from, which shows the sign-in page although
+    the session is still alive (found live). Momentum's home page is opened again in that tab, in the background."""
+    app, crm, context, momentum_tab, work_tab, active = own_chrome
+    pilot = app.autopilot
+    pilot.alert = lambda title, body, link="": None
+    pilot.tick()
+    momentum_tab.goto(SITE + "/acrm/servlet/login")  # the session is still alive
+    pilot.tick()
+    assert pilot.state == "watching", (pilot.state, pilot.detail)
+    momentum_tab.wait_for_url("**/acrm/servlet/general?cmd=home", timeout=15000)  # Momentum's home page, in the same tab
+    assert active() == ["about:blank"], "brought back without taking over the person's tab"
+
+
+def test_a_person_typing_on_the_sign_in_page_is_never_navigated_away(own_chrome):
+    app, crm, context, momentum_tab, work_tab, active = own_chrome
+    pilot = app.autopilot
+    pilot.alert = lambda title, body, link="": None
+    pilot.tick()
+    momentum_tab.goto(SITE + "/acrm/servlet/login")
+    momentum_tab.fill("#login_user", "someone")  # a person is signing in on that tab
+    pilot.tick()
+    assert "/servlet/login" in momentum_tab.url, "never taken away from someone typing"
+    assert momentum_tab.input_value("#login_user") == "someone"
+    assert pilot.state == "signed_out", (pilot.state, pilot.detail)
