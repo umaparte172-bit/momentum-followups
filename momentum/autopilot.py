@@ -296,12 +296,12 @@ class Autopilot:
             self.failures += 1
             self.state, self.detail = "error", "Could not read the report: " + str(exc)[:240]
             if self.failures == 3:
-                self.alert("Autopilot cannot read the report", self.detail)
+                # Momentum's code or "session expired" page may not look like its sign-in page: say how to reconnect too.
+                link = self.reconnect_link()
+                self.alert("Autopilot cannot read the report",
+                           self.detail + ". If Momentum is asking you to sign in again: " + (f"reconnect here: {link}" if link else self.where_to_sign_in() + "."),
+                           link)
             return min(interval, 120)
-        if self.signed_out_alerted or self.app.ledger.get_meta("autopilot:signout_alerted"):
-            self.alert("Momentum is connected again", "Autopilot is reading the report again.")
-            self.app.ledger.set_meta("autopilot:signout_alerted", "")
-        self.signed_out_alerted, self.signed_out_since = False, None
         self.signed_in()
         self.failures = 0
         if not self.last_sync or int(self.last_sync // 86400) != int(time.time() // 86400):
@@ -329,7 +329,7 @@ class Autopilot:
             return
         try:
             self.read_report()
-            self.signed_in()
+            self.signed_in()  # also while paused or off: a later sign-out is alerted again
             self.detail += "; Momentum session kept active"
         except Exception as exc:
             if self._signed_out(exc):
@@ -340,7 +340,12 @@ class Autopilot:
     SIGN_IN_GRACE = 180  # seconds: a browser restart or a slow page is not reported as a sign-out
 
     def signed_in(self):
-        """A good read: Momentum is signed in. The start of a session is noted once."""
+        """A good read: Momentum is signed in. The start of a session is noted once; after a sign-out that was alerted,
+        "connected again" is said once, and the next sign-out is alerted again."""
+        if self.signed_out_alerted or self.app.ledger.get_meta("autopilot:signout_alerted"):
+            self.alert("Momentum is connected again", "Autopilot can reach Momentum again.")
+            self.app.ledger.set_meta("autopilot:signout_alerted", "")
+        self.signed_out_alerted, self.signed_out_since = False, None
         if self.session_since is None:
             self.session_since = time.time()
             self.log("", "", "session", "started", "Momentum is signed in")
@@ -415,12 +420,22 @@ class Autopilot:
         for x in fresh:
             self._db("INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, ?, ?)", (x["id"], x["name"], now, "held" if held else "new", now,
                                                                             "Held: too many new leads at once" if held else ""))
+            self._keep_row(x["id"])
             self.log(x["id"], x["name"], "sync", "held" if held else "new", "Entered the report")
         if held:
             self.alert("Autopilot held new leads for review",
                        f"{len(fresh)} leads entered the report at once (more than {limit}). They were not worked. "
                        "Check the report; release them in the dashboard (Autopilot) if this is expected.")
         self.detail = f"Report read: {len(leads)} leads, {len(fresh)} new"
+
+    def _keep_row(self, lead_id):
+        """The lead's report row as it was when Autopilot found it (its last contact date, empty for a lead never contacted).
+        Its later steps can run after the lead has left the report (Autopilot's own text updates Momentum's last contact):
+        they still need it, or a never-contacted lead would look like "no contact history could be read". Contact
+        History is still read before every step, so any real contact since then still stops the rest."""
+        key = "autopilot:row:" + lead_id
+        if lead_id in self.rows and not self.app.ledger.get_meta(key):
+            self.app.ledger.set_meta(key, json.dumps(self.rows[lead_id]))
 
     def release_held(self):
         self._db("UPDATE seen SET state='new', detail='' WHERE state='held'")
@@ -458,17 +473,34 @@ class Autopilot:
         if queue:
             self.detail = f"Checked: {len(queue)} new lead(s) handled; see Activity"
 
-    def work_lead(self, lead_id, name, live):
+    def work_lead(self, lead_id, name, live, test=False):
         with self.working:
-            return self._work_lead(lead_id, name, live)
+            return self._work_lead(lead_id, name, live, test)
 
-    def _work_lead(self, lead_id, name, live):
+    def _halt(self, live, test=False):
+        """Why the next step of a lead must wait, checked right before every step (not only before each lead): a Pause, a
+        switch to Watch only or Off, or the end of sending hours stops what is still pending for this lead at once."""
+        if self.quit.is_set():
+            return "The tool is stopping"
+        if self.paused:
+            return "Paused"
+        if live and not test:
+            if not self.settings["enabled"]:
+                return "Autopilot was turned off"
+            if self.settings["mode"] != "live":
+                return "Switched to Watch only"
+        if live and not self.in_hours():
+            return "Outside sending hours"
+        return None
+
+    def _work_lead(self, lead_id, name, live, test=False):
         self._set(lead_id, "working")
         self.state, self.detail = "working", f"Working on {name}"
         # When this lead was first worked: what Autopilot itself did since then is not "recent contact" for its next steps.
         key = "autopilot:started:" + lead_id
         started = float(self.app.ledger.get_meta(key) or 0) or time.time()
         self.app.ledger.set_meta(key, str(started))
+        self._keep_row(lead_id)
         # Steps already finished for this lead (sent, skipped for a reason, or unconfirmed) are never run again;
         # a step that failed before anything was clicked is tried again at the next check, up to MAX_TRIES times.
         # Watch-only results are kept apart: what was only shown is never taken for something done.
@@ -492,6 +524,12 @@ class Autopilot:
                 outcome.append((step, "skipped", "Not set up yet: choose it in Settings"))
                 self.log(lead_id, name, step, "skipped", "Not set up yet: choose it in Settings")
                 continue
+            halt = self._halt(live, test)
+            if halt:
+                # Nothing of this step was done. Steps already done stay done; the rest waits (the lead stays in the queue).
+                self.log(lead_id, name, step, "waiting", f"{halt}: this step and the rest of this lead wait")
+                self._set(lead_id, "new", halt)
+                return
             try:
                 own = [d for st, d in finished.values() if st == "sent"]  # the Contact History entries this lead's earlier steps made
                 self.app.autopilot_using = True
@@ -505,6 +543,13 @@ class Autopilot:
                     return
                 row, error = {"status": "failed", "detail": str(exc)}, str(exc)
             status, detail = row.get("status", "failed"), row.get("detail") or error or ""
+            if status == "skipped" and detail.startswith("Unresolved earlier attempt"):
+                status = "uncertain"  # an earlier try was clicked and never confirmed (a timeout, a restart): never a plain skip
+            if status == "skipped" and detail.startswith("Daily sending limit reached"):
+                # The tool's own daily limit (only when limits are switched on): nothing was done; this step waits for tomorrow.
+                self.log(lead_id, name, step, "waiting", "Daily sending limit reached; this lead waits for tomorrow")
+                self._set(lead_id, "new", "Daily sending limit reached")
+                return
             if status == "skipped" and detail.startswith("Stopped"):
                 # Someone pressed Stop on the dashboard: nothing was done, and this lead is simply worked later.
                 self.log(lead_id, name, step, "stopped", "Stopped from the dashboard; this lead is worked at the next check")
@@ -512,6 +557,15 @@ class Autopilot:
                 return
             self.log(lead_id, name, step, status, detail)
             outcome.append((step, status, detail))
+            if status == "uncertain":
+                # Clicked, not confirmed: recorded at once and never tried again (the ledger blocks it until resolved).
+                finished[step] = (status, detail)
+                self.app.ledger.set_meta(steps_key, json.dumps(finished))
+                self.alert("Autopilot could not confirm an action", f"{name}: {step} ({detail[:150]}). Check Contact History, then resolve it on the dashboard.")
+                if self._signed_out_text(detail) or self._signed_out_text(error or ""):
+                    self._set(lead_id, "new", "Waiting for Momentum sign-in")
+                    return "signed_out"
+                continue
             if status != "sent" and (self._signed_out_text(detail) or self._signed_out_text(error or "")):
                 # Nothing more can be done without Momentum. Steps already done stay done (the ledger blocks repeats).
                 self._set(lead_id, "new", "Waiting for Momentum sign-in")
@@ -534,8 +588,6 @@ class Autopilot:
             words = {"sent": "done", "dry-run": "ready (watch only)", "skipped": "skipped", "failed": "failed", "uncertain": "not confirmed"}
             lines = [f"{s.capitalize()}: {words.get(st, st)}" + (f" - {d}" if st in ("skipped", "failed", "uncertain") else "") for s, st, d in outcome]
             self.alert(("New lead worked: " if live else "New lead (watch only): ") + name, "\n".join(lines))
-        if any(st == "uncertain" for _, st, _ in outcome):
-            self.alert("Autopilot could not confirm an action", f"{name}: check Contact History, then resolve it on the dashboard.")
 
     @staticmethod
     def _signed_out_text(text):
@@ -562,6 +614,8 @@ class Autopilot:
         config = {"channel": step, "own_steps_since": started, "own_entries": list(own), "no_focus": True, **self.bridge_only()}
         if lead_id and lead_id in self.rows:
             config["report_rows"] = {lead_id: self.rows[lead_id]}
+        elif lead_id and self.app.ledger.get_meta("autopilot:row:" + lead_id):
+            config["report_rows"] = {lead_id: json.loads(self.app.ledger.get_meta("autopilot:row:" + lead_id))}
         if step in ("text", "email"):
             chosen = s[step]
             if chosen.get("custom"):
@@ -684,7 +738,7 @@ class Autopilot:
         rows = self._db("SELECT name, state FROM seen WHERE lead_id=?", (str(lead_id),))
         if not rows or rows[0][1] in ("baseline", "working", "done"):
             raise ValueError("Pick a lead Autopilot found new (watched, waiting or held), not one of the starting list or one already worked")
-        if self.testing or not self.working.acquire(False):
+        if (self.testing and not self.testing.get("done")) or not self.working.acquire(False):
             raise ValueError("Autopilot is working on a lead right now; try again in a minute")
         self.working.release()
         name = rows[0][0]
@@ -698,7 +752,7 @@ class Autopilot:
                     deadline = time.time() + 300
                     while self.app.operation.locked() and time.time() < deadline and not self.quit.is_set():
                         time.sleep(1)
-                    result = self.work_lead(str(lead_id), name, True)
+                    result = self.work_lead(str(lead_id), name, True, test=True)
                     state = self._db("SELECT state, detail FROM seen WHERE lead_id=?", (str(lead_id),))[0]
                     if result == "signed_out" or not (state[0] == "new" and not state[1]):
                         break  # done, or waiting for a sign-in; "new" with no reason means Momentum was busy: try again

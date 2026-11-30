@@ -177,6 +177,12 @@ class Ledger:
             rows = self.db.execute("SELECT status, updated FROM sends WHERE lead_id=? OR email=?", send_key(lead)).fetchall()
         return any(not self._may_repeat(row, now) for row in rows)
 
+    def unresolved(self, lead):
+        """An earlier attempt at this same action whose outcome is not known (clicked, never confirmed, or interrupted)."""
+        with self.lock:
+            rows = self.db.execute("SELECT status FROM sends WHERE lead_id=? OR email=?", send_key(lead)).fetchall()
+        return any(row["status"] != "sent" for row in rows)
+
     def _may_repeat(self, row, now=None):
         if not self.repeat_hours or row["status"] != "sent":
             return False

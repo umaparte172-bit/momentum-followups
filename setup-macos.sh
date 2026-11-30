@@ -9,9 +9,13 @@ python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newe
 # An older copy that is still running would keep serving the old build. The background service (always-on) is paused
 # for the update and started again at the end, on the new build.
 DAEMON=/Library/LaunchDaemons/com.momentum.autopilot.plist
+RESUME_DAEMON=""
 if [ -f "$DAEMON" ]; then
   echo "Pausing the background service for the update (macOS may ask for your Mac password):"
   sudo launchctl unload "$DAEMON" || true
+  RESUME_DAEMON=1
+  # If the update stops partway, the background service must not stay off: start it again on the build it ran before.
+  trap 'echo "The update did not finish. Starting the background service again on the build it had before."; sudo launchctl load -w "$DAEMON" || true' EXIT
 fi
 bash stop-macos.sh
 # Files left over from an earlier build must not end up in this one.
@@ -45,9 +49,14 @@ fi
 bash install-extension-macos.command || true
 echo
 .venv/bin/python -c 'import momentum; from momentum.bridge import expected_version; print("Installed build", momentum.VERSION, "with Momentum Bridge", expected_version())'
-echo "Next: in chrome://extensions click the reload arrow on Momentum Bridge (first install: Developer mode, Load unpacked,"
-echo "folder ~/MomentumBridge-extension), reload your Momentum tab, then run: bash start-macos.command"
-if [ -f "$DAEMON" ]; then
-  sudo launchctl load -w "$DAEMON"
-  echo "The background service is running again, on this build."
+if [ -n "$RESUME_DAEMON" ]; then
+  # The background service runs its own installed copy: install this build for it, or macOS would keep running the old
+  # one. The Momentum sign-in is kept (it lives in ~/.momentum-followups, not in the tool's folder).
+  # The safety net above stays until the new install runs: if this step fails, the build from before is started again.
+  MOMENTUM_UPDATING=1 bash always-on-mac.command
+  trap - EXIT
+  echo "The background service is running again, on this build. Dashboard: http://127.0.0.1:8765"
+else
+  echo "Next: in chrome://extensions click the reload arrow on Momentum Bridge (first install: Developer mode, Load unpacked,"
+  echo "folder ~/MomentumBridge-extension), reload your Momentum tab, then run: bash start-macos.command"
 fi

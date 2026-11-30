@@ -438,6 +438,153 @@ class AutopilotTests(unittest.TestCase):
         self.pilot.tick()
         self.assertEqual(self.world.done, [("90", "text"), ("90", "email"), ("90", "task")])
 
+    # --- found in the review before the live test -------------------------------------------------
+    def _wait_test_done(self, seconds=15):
+        deadline = time.time() + seconds
+        while not (self.pilot.testing or {}).get("done") and time.time() < deadline:
+            time.sleep(0.05)
+
+    def test_pause_watch_only_or_the_end_of_sending_hours_between_steps_stop_the_rest_of_the_lead(self):
+        self.pilot.tick()
+        original = self.app.factory
+        cases = (("140", lambda: self.pilot.pause(True)),
+                 ("141", lambda: self.pilot.save({"mode": "watch"})),
+                 ("142", lambda: setattr(self.pilot, "in_hours", lambda now=None: False)))
+        for lead, act in cases:
+            self.world.report.append(lead)
+
+            class Interrupt(original):
+                def send(inner, message, act=act):
+                    done = super().send(message)
+                    if message["channel"] == "text":
+                        act()  # Pause / Watch only / 8 PM, right after the text went out
+                    return done
+            self.app.factory = Interrupt
+            self.pilot.tick()
+            self.app.factory = original
+            self.assertEqual([d for d in self.world.done if d[0] == lead], [(lead, "text")], "nothing after the text: " + lead)
+            waiting = [l for l in self.pilot.snapshot()["log"] if l["lead_id"] == lead and l["status"] == "waiting"]
+            self.assertTrue(waiting, "the Activity says why the rest waits")
+            # back to normal for the next case
+            self.pilot.pause(False)
+            self.pilot.save({"mode": "live"})
+            self.pilot.in_hours = lambda now=None: True
+            self.world.report.remove(lead)
+        self.pilot.tick()  # resumed: the rest is done once, the text never twice
+        for lead in ("140", "142"):
+            self.assertEqual([d for d in self.world.done if d[0] == lead], [(lead, "text"), (lead, "email"), (lead, "task")])
+
+    def test_a_dashboard_pause_left_over_never_holds_autopilot(self):
+        import threading
+        self.pilot.tick()
+        self.app.pause.set()  # paused a dashboard batch, then pressed Stop: the Pause stays set
+        self.world.report.append("150")
+        worker = threading.Thread(target=self.pilot.tick, daemon=True)
+        worker.start()
+        worker.join(30)
+        self.assertFalse(worker.is_alive(), "Autopilot must not wait for the dashboard's Resume")
+        self.assertEqual([d for d in self.world.done if d[0] == "150"], [("150", "text"), ("150", "email"), ("150", "task")])
+        self.assertFalse(self.app.operation.locked())
+
+    def test_later_steps_keep_the_report_row_after_the_lead_left_the_report(self):
+        original = self.app.factory
+        seen = []
+        world = self.world
+
+        class WithRows(original):
+            def leads(inner, light=False):
+                out = super().leads(light)
+                inner.report = {x["id"]: {"id": x["id"], "name": x["name"], "last": ""} for x in out}  # never contacted
+                return out
+
+            def inspect(inner, lead_id):
+                seen.append((lead_id, inner.config["channel"], dict(inner.config.get("report_rows") or {})))
+                return super().inspect(lead_id)
+
+            def send(inner, message):
+                done = super().send(message)
+                if message["channel"] == "text":
+                    world.signed_in = False  # signed out right after the text...
+                    world.report.remove("160")  # ...and the text took the lead out of the report
+                return done
+        self.app.factory = WithRows
+        self.pilot.tick()
+        self.world.report.append("160")
+        self.pilot.tick()
+        self.world.signed_in = True
+        self.pilot.tick()  # the email and the call task run on a later check, with the lead no longer in the report
+        later = [rows for lead, channel, rows in seen if lead == "160" and channel in ("email", "task")]
+        self.assertTrue(later)
+        for rows in later:
+            self.assertEqual(rows.get("160", {}).get("last"), "", "the row from when the lead was found goes with every step")
+        self.assertEqual([d for d in self.world.done if d[0] == "160"], [("160", "text"), ("160", "email"), ("160", "task")])
+
+    def test_an_unconfirmed_send_is_alerted_and_never_shown_as_skipped(self):
+        self.pilot.tick()
+        self.world.report.append("170")
+        original = self.app.factory
+
+        class Timeout(original):
+            def send(inner, message):
+                if message["channel"] == "text":
+                    raise BridgeError("The browser did not answer in time. Check the Momentum tab and try again.")  # after the click
+                return super().send(message)
+        self.app.factory = Timeout
+        self.pilot.tick()
+        self.app.factory = original
+        self.pilot.tick()
+        self.assertEqual([d for d in self.world.done if d[0] == "170"], [("170", "email"), ("170", "task")], "never clicked twice")
+        text = [l["status"] for l in self.pilot.snapshot()["log"] if l["lead_id"] == "170" and l["step"] == "text"]
+        self.assertIn("uncertain", text)
+        self.assertNotIn("skipped", text)
+        self.assertEqual(sum("could not confirm" in a[0] for a in self.pilot.alerts), 1, "alerted once")
+
+    def test_an_attempt_left_unresolved_by_a_restart_is_reported_as_not_confirmed(self):
+        self.pilot.tick()
+        self.world.report.append("171")
+        # The tool stopped right after clicking Send for this text: the ledger holds it as unresolved.
+        self.app.ledger.reserve({"id": "171", "channel": "text", "to": "(310)555-0171", "email": ""}, "earlier-batch")
+        self.pilot.tick()
+        self.assertEqual([d for d in self.world.done if d[0] == "171"], [("171", "email"), ("171", "task")])
+        text = [l for l in self.pilot.snapshot()["log"] if l["lead_id"] == "171" and l["step"] == "text"]
+        self.assertEqual([l["status"] for l in text], ["uncertain"])
+        self.assertIn("Unresolved earlier attempt", text[0]["detail"])
+        self.assertTrue(any("could not confirm" in a[0] for a in self.pilot.alerts))
+
+    def test_the_one_lead_test_can_be_run_again_on_another_lead(self):
+        self.pilot.save({"mode": "watch"})
+        self.pilot.tick()
+        self.world.report += ["180", "181"]
+        self.pilot.tick()
+        self.pilot.test_lead("180", "TEST ONE LEAD")
+        self._wait_test_done()
+        self.pilot.test_lead("181", "TEST ONE LEAD")  # a second test, without a restart
+        self._wait_test_done()
+        self.assertEqual([d for d in self.world.done if d[0] == "181"], [("181", "text"), ("181", "email"), ("181", "task")])
+
+    def test_a_second_sign_out_while_paused_is_alerted_again(self):
+        self.pilot.tick()
+        self.pilot.pause(True)
+        for _ in range(2):
+            self.world.signed_in = False
+            self.pilot.keep_alive()
+            self.world.signed_in = True
+            self.pilot.keep_alive()
+        titles = [a[0] for a in self.pilot.alerts]
+        self.assertEqual(titles.count("Momentum needs you to sign in again"), 2)
+        self.assertEqual(titles.count("Momentum is connected again"), 2)
+
+    def test_the_tools_daily_limit_makes_a_step_wait_for_tomorrow(self):
+        self.pilot.tick()
+        self.app.config.update(daily_limit=1, enforce_limits=True)
+        self.world.report.append("190")
+        self.pilot.tick()
+        self.assertEqual([d for d in self.world.done if d[0] == "190"], [("190", "text")])
+        self.assertEqual(self.pilot.counts()["queued"], 1, "the lead waits; the email is not given up")
+        self.app.config.update(daily_limit=0)  # the next day
+        self.pilot.tick()
+        self.assertEqual([d for d in self.world.done if d[0] == "190"], [("190", "text"), ("190", "email"), ("190", "task")])
+
     def test_a_custom_email_needs_a_subject(self):
         with self.assertRaises(ValueError):
             self.pilot.save({"email": {"template_id": "", "custom": {"subject": " ", "body": "Hi"}}})

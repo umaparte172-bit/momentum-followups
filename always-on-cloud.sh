@@ -13,6 +13,7 @@ CRM="${MOMENTUM_CRM:-}"
 ACCOUNT="${MOMENTUM_ACCOUNT:-}"
 APP=/opt/momentum
 DATA=/var/lib/momentum
+case "$(pwd -P)/" in "$APP"/*) echo "Run this from the unzipped folder of the new build, not from $APP."; exit 1;; esac
 
 apt-get update -y
 apt-get install -y python3 python3-venv python3-pip curl gnupg debian-keyring debian-archive-keyring apt-transport-https

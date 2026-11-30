@@ -15,6 +15,9 @@ from .bridge_adapter import MomentumRefused, NotSent
 from .full_report import FullReport
 from .core import CHANNELS, LeadExcluded, Ledger, eligible, required_owner, fingerprint, placeholders, send_key
 
+# A step held back because an earlier attempt at it was clicked but never confirmed (or interrupted): not a plain skip.
+UNRESOLVED_ATTEMPT = "Unresolved earlier attempt: check Contact History, then resolve it on the dashboard"
+
 
 def short_error(exc):
     """One readable line: browser libraries append long launch logs that do not belong in the interface."""
@@ -406,7 +409,7 @@ class Application:
             self.stop.clear()
             self.busy, self.error = True, None  # the dashboard keeps showing its own last batch
             self.job = f"Autopilot: {channel} for {name}"
-            config = {**self.config, **extra, "channel": channel}
+            config = {**self.config, **extra, "channel": channel, "autopilot_step": True}
             if channel in ("call", "task"):
                 config["delay_seconds"] = 0
             handed_off = True
@@ -427,13 +430,16 @@ class Application:
         return {"id": "direct", "template": template, "template_name": name, "channel": channel, "extra": extra, "messages": messages}
 
     def _run(self, batch, messages, config, dry, test):
+        # The dashboard's Pause holds the dashboard's own batches. An Autopilot step is never held by it: a Pause left over
+        # from an earlier batch (or pressed during a step) would otherwise keep Autopilot waiting, holding Momentum, for good.
+        pause = threading.Event() if config.get("autopilot_step") else self.pause
         try:
             with self.factory(config) as crm:
                 failures = waits = unsure = 0
                 queue, retried, attempts = list(messages), set(), {}
                 while queue:
                     original = queue.pop(0)
-                    while self.pause.is_set() and not self.stop.wait(.1):
+                    while pause.is_set() and not self.stop.wait(.1):
                         pass
                     if self.stop.is_set():
                         self.ledger.outcome(batch, original["id"], "skipped", "Stopped; eligible for a fresh preview")
@@ -457,7 +463,7 @@ class Application:
                             if self.stop.is_set():
                                 self.ledger.outcome(batch, original["id"], "skipped", "Stopped before sending")
                                 continue
-                        while self.pause.is_set() and not self.stop.wait(.1):
+                        while pause.is_set() and not self.stop.wait(.1):
                             pass
                         if self.stop.is_set():
                             self.ledger.outcome(batch, original["id"], "skipped", "Stopped before recheck")
@@ -469,9 +475,9 @@ class Application:
                                 self.ledger.outcome(batch, original["id"], "skipped", exc.reason)
                                 current = None
                                 break
-                            if not self.pause.is_set() or self.stop.is_set():
+                            if not pause.is_set() or self.stop.is_set():
                                 break
-                            while self.pause.is_set() and not self.stop.wait(.1):
+                            while pause.is_set() and not self.stop.wait(.1):
                                 pass
                             if self.stop.is_set():
                                 break
@@ -479,7 +485,8 @@ class Application:
                             continue
                         reason = eligible(current, required_owner(config))
                         if not reason and self.ledger.blocked(current):
-                            reason = "Duplicate or unresolved send attempt"
+                            reason = (UNRESOLVED_ATTEMPT if self.ledger.unresolved({**current, "channel": config["channel"]})
+                                      else "Duplicate or unresolved send attempt")
                         current["channel"] = config["channel"]
                         if original.get("deferred"):
                             # Not previewed on its own: the recipient and opt-outs were just checked; the message must not be empty.

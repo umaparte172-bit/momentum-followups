@@ -79,6 +79,9 @@ jobs:
           bash always-on-mac.command
           test -f /Library/LaunchDaemons/com.momentum.autopilot.plist
           plutil -lint /Library/LaunchDaemons/com.momentum.autopilot.plist
+          # The service runs its own installed copy (never the unzipped folder, which macOS may hide from services).
+          FIRST="$(grep -o "$HOME/.momentum-autopilot/env-[0-9]*" /Library/LaunchDaemons/com.momentum.autopilot.plist | head -1)"
+          test -n "$FIRST" && test -x "$FIRST/bin/python" || { echo "::error::The service does not run its own installed copy"; cat /Library/LaunchDaemons/com.momentum.autopilot.plist; exit 1; }
           sudo launchctl print system/com.momentum.autopilot | head -20
           state() { curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/api/state || true; }
           connected() { state | .venv/bin/python -c "import sys, json; d = json.load(sys.stdin); b = d['bridge']; sys.exit(0 if b['connected'] and b['account'] == 'Alex Morgan Rivera' else 1)" 2>/dev/null; }
@@ -99,4 +102,19 @@ jobs:
           for i in $(seq 1 120); do if connected; then ok=1; break; fi; sleep 2; done
           if [ -z "$ok" ]; then echo "::error::The background service did not come back after it stopped"; tail -50 "$HOME/Library/Logs/momentum-autopilot.log" || true; exit 1; fi
           echo "It came back by itself"
+          # An update, as Alex does it: the new build in a new folder, then setup-macos.sh there. The background service
+          # must then run a fresh install of it (not the old one), the old install must be gone, and it connects again.
+          NEW="$RUNNER_TEMP/momentum-update"
+          rsync -a --exclude .venv --exclude .git --exclude build --exclude '*.egg-info' ./ "$NEW/"
+          ( cd "$NEW" && bash setup-macos.sh ) > update.txt 2>&1 || { cat update.txt; exit 1; }
+          tail -5 update.txt
+          grep -q "running again, on this build" update.txt
+          SECOND="$(grep -o "$HOME/.momentum-autopilot/env-[0-9]*" /Library/LaunchDaemons/com.momentum.autopilot.plist | head -1)"
+          if [ -z "$SECOND" ] || [ "$SECOND" = "$FIRST" ]; then echo "::error::After the update the service still runs the old install"; cat /Library/LaunchDaemons/com.momentum.autopilot.plist; exit 1; fi
+          if [ -e "$FIRST" ]; then echo "::error::The old install was not removed"; exit 1; fi
+          ok=""
+          for i in $(seq 1 120); do if connected; then ok=1; break; fi; sleep 2; done
+          if [ -z "$ok" ]; then echo "::error::The background service did not come back after the update"; tail -50 "$HOME/Library/Logs/momentum-autopilot.log" || true; exit 1; fi
+          pgrep -fl "momentum.server --always-on" || { echo "::error::The service is not running after the update"; exit 1; }
+          echo "After the update the service runs the new install and is connected again"
           sudo launchctl unload -w /Library/LaunchDaemons/com.momentum.autopilot.plist

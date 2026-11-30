@@ -1028,7 +1028,7 @@ stage();
   const open = new Set();
   const STEP = {text: ['chat-dots', 'Text'], email: ['envelope', 'Email'], task: ['telephone', 'Call task']};
   const OUTCOME = {sent: ['good', 'Done'], 'dry-run': ['soft', 'Would do (watch only)'], skipped: ['warn', 'Skipped'], failed: ['bad', 'Failed'],
-                   uncertain: ['bad', 'Not confirmed'], stopped: ['warn', 'Stopped']};
+                   uncertain: ['bad', 'Not confirmed'], stopped: ['warn', 'Stopped'], waiting: ['soft', 'Waiting']};
   function describe(l) {
     const name = l.name || '';
     if (STEP[l.step]) {

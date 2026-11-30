@@ -1,14 +1,14 @@
 # Always-on Momentum (Autopilot)
 
-Autopilot keeps working while your Mac is off. It runs on a cloud server, or on a PC that stays on. Every few minutes it checks the "No Contact > 72 Hours" report:
+Autopilot keeps working while your Mac is off. It runs on a cloud server, on a PC that stays on, or in the background on your Mac. Nothing has to be switched on: from the first start it watches (Watch only: it shows what it would do and sends nothing), and it keeps running through restarts.
 
-Nothing has to be switched on. From the first start it watches (watch-only: it shows what it would do and sends nothing), and it keeps running through restarts.
+Every few minutes it checks the "No Contact > 72 Hours" report:
 
 1. **First check:** records the leads already in the report (the starting list). They are never worked.
 2. **Every check after that:** each lead that is new to the report gets, in this order:
    - your saved **text**: to the cell number, or to the home or work number when there is no cell number that may be texted
    - your saved **email**
-   - a **call task** for you in Momentum (for example Phone Call, due today, with your note)
+   - a **call task** for you in Momentum (Momentum's **Schedule Call**: your call type, for example Prospecting, due today at the next quarter hour, with your note)
 
 Each step rechecks the lead in Momentum right before it runs, with the same checks as the dashboard:
 - **Opted out, or do-not-call / do-not-text numbers:** skipped.
@@ -38,11 +38,12 @@ Momentum has no public API, so Autopilot uses the same Momentum Bridge extension
 | Where | Run | Where you sign in |
 |---|---|---|
 | Cloud server (Ubuntu 22.04/24.04, 2 GB RAM) | `sudo MOMENTUM_DOMAIN=autopilot.yourdomain.com bash always-on-cloud.sh` | In the dashboard's Autopilot part, from your phone or laptop: **Sign in to Momentum** shows the server's browser |
-| Windows PC that stays on | `powershell -ExecutionPolicy Bypass -File .\always-on-windows.ps1` | On that PC at `http://127.0.0.1:8765 (menu Autopilot)`, **Sign in to Momentum**. Run the command in PowerShell **as administrator**. It starts with Windows, even before anyone signs in to the PC. |
-| Alex's Mac | `bash setup-macos.sh` then `bash always-on-mac.command` (asks for the Mac password once) | On that Mac at `http://127.0.0.1:8765 (menu Autopilot)`, **Sign in to Momentum**. It runs in the background with a browser of its own and no window, and starts with the Mac, before anyone logs in. Your own Chrome is never used, and no tab is brought to the front. Keep the Mac plugged in: a closed MacBook lid still makes it sleep. |
+| Windows PC that stays on | `powershell -ExecutionPolicy Bypass -File .\always-on-windows.ps1` | On that PC at `http://127.0.0.1:8765`, menu **Autopilot**, **Sign in to Momentum**. Run the command in PowerShell **as administrator**. It starts with Windows, even before anyone signs in to the PC. |
+| Alex's Mac | `bash setup-macos.sh` then `bash always-on-mac.command` (asks for the Mac password once) | On that Mac at `http://127.0.0.1:8765`, menu **Autopilot**, **Sign in to Momentum**. It runs in the background with a browser of its own and no window, and starts with the Mac, before anyone logs in. Your own Chrome is never used, and no tab is brought to the front. Keep the Mac plugged in: a closed MacBook lid still makes it sleep. The service installs its own copy of the tool in `~/.momentum-autopilot`, so the unzipped folder can stay in Downloads. |
 
 - **Cloud:** your whole dashboard and Autopilot in the dashboard sit behind a password you choose during install, served over HTTPS. Open your address on your phone or laptop; Autopilot is in the dashboard's menu.
-- **PC or Mac:** the page is at `http://127.0.0.1:8765 (menu Autopilot)` on that computer, and the usual dashboard is at `http://127.0.0.1:8765`. It works through the same background browser. On a Mac, `start-macos.command` just says where it is.
+- **PC or Mac:** the dashboard is at `http://127.0.0.1:8765` on that computer, with Autopilot in its menu. It works through the same background browser. On a Mac, `start-macos.command` just says where it is.
+- **Updating:** on the Mac, unzip the new build and run `bash setup-macos.sh` in its folder (see `UPDATE-MAC.md`); the background service switches to the new build by itself. On the cloud server or the PC, run the same install command again from the new folder. Your settings, send history and Momentum sign-in are kept.
 - **Cloud or Mac:** the same tool runs on either. Use one at a time:
   - Two copies are two Momentum sign-ins for the same account, and Momentum may allow only one, so they could keep signing each other out.
   - Each copy keeps its own send history. (Momentum's own history still stops the second text, since any text in the last 72 hours counts.)
@@ -50,10 +51,10 @@ Momentum has no public API, so Autopilot uses the same Momentum Bridge extension
 ## First start
 
 1. Open the dashboard, go to Autopilot (top menu) and click **Sign in to Momentum**. The server's browser appears; tap a field, type in the box under it, and sign in with your code. On a phone, **Zoom** makes the fields bigger, and **Hide** hides what you type for the password. Then tap **I'm signed in: check now**.
-2. Click **Read choices from Momentum**. This loads your saved text and email templates and Momentum's task types. Nothing is saved in Momentum.
-3. In **Settings**, choose:
+2. Open **Settings** (top right of Autopilot) and click **Read choices from Momentum**. This loads your saved text and email templates and Momentum's call types. Nothing is saved in Momentum.
+3. Still in **Settings**, choose:
    - the text and the email
-   - the task type, when it is due, and its note
+   - the call type, when it is due, and its note
    - your sending hours
    - phone alerts: the page shows a private topic it made for you. Install the free ntfy app once and subscribe to that topic. If Momentum needs a fresh sign-in, the alert's link opens the sign-in screen directly. Alerts about each lead name the customer, so they are off unless you turn them on.
 4. It is already in **Watch only**. With your Mac off:
@@ -61,7 +62,7 @@ Momentum has no public API, so Autopilot uses the same Momentum Bridge extension
    - **Found by Autopilot** lists every lead that newly enters it.
    - **Activity** shows exactly what would be sent.
 5. **Test on one lead:** in **Found by Autopilot**, click **Test** next to one lead and type `TEST ONE LEAD`. It does the real text, email and call task for that lead only, with every check. Automatic outreach stays off.
-6. When that looks right in Momentum, choose **Live** and save.
+6. When that lead looks right in Momentum (one text, one email, and the call under Scheduled Follow-up), choose **Live** in Settings and save.
 
 ## Safety
 

@@ -114,3 +114,12 @@ jobs:
           Start-Sleep 20
           Wait-Connected
           Write-Host 'It came back by itself'
+          # An update: the installer run again while the service runs. It must reinstall (no file in use, no copy started
+          # halfway) and the service must be enabled and connected again afterwards.
+          powershell -ExecutionPolicy Bypass -File .\always-on-windows.ps1
+          if ($LASTEXITCODE -ne 0) { throw "The installer failed when run again as an update (exit $LASTEXITCODE)" }
+          $task = Get-ScheduledTask -TaskName 'Momentum Autopilot'
+          if ($task.State -eq 'Disabled') { throw 'After the update the task is still switched off' }
+          Start-Sleep 10
+          Wait-Connected
+          Write-Host 'After the update it is running and connected again'

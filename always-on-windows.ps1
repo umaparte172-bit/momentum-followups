@@ -25,7 +25,21 @@ $py = Join-Path $venv 'Scripts\python.exe'
 $pyw = Join-Path $venv 'Scripts\pythonw.exe'
 New-Item -ItemType Directory -Force -Path $app | Out-Null
 $old = Get-ScheduledTask -TaskName 'Momentum Autopilot' -ErrorAction SilentlyContinue
-if ($old) { Stop-ScheduledTask -TaskName 'Momentum Autopilot' -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3 }
+if ($old) {
+  # An update: the every-minute trigger would start the old build again while it is being reinstalled (and Windows
+  # would refuse to replace files in use), so the task is switched off until it is registered again below.
+  Disable-ScheduledTask -TaskName 'Momentum Autopilot' -ErrorAction SilentlyContinue | Out-Null
+  Stop-ScheduledTask -TaskName 'Momentum Autopilot' -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 3
+}
+trap {
+  # Stopped partway: the tool must not stay off. Start the build it had before again.
+  if ($old) {
+    Enable-ScheduledTask -TaskName 'Momentum Autopilot' -ErrorAction SilentlyContinue | Out-Null
+    Start-ScheduledTask -TaskName 'Momentum Autopilot' -ErrorAction SilentlyContinue
+  }
+  break
+}
 if (-not (Test-Path $py)) { & $base @baseArgs -m venv $venv }
 & $py -m pip install --upgrade pip
 & $py -m pip install --force-reinstall --no-cache-dir .

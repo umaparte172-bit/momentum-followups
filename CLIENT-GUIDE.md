@@ -44,13 +44,13 @@ In **Full report**, filter by lead source and by **Has a phone number** (texts a
 2. Choose the action and the message (or the call type and result).
 3. **Preview** is optional. Without it, each person is checked once, right before their own email, text or call log, and skipped if anything is wrong.
 4. Turn **Dry run** off, click **Send**, then **Yes, do it now**. The whole selection is queued and done one lead at a time. There's no hourly or daily cap of the tool's own.
-5. Watch the **Activity log**: *sent*, *skipped* and *failed*. You can export it as CSV. **Pause**, **Resume** and **Stop** work any time, but something that's already been sent can't be pulled back.
+5. The batch numbers update in **Campaigns**; open **Activity** in the top menu for every result: *sent*, *skipped* and *failed*. You can export it as CSV there. **Pause**, **Resume** and **Stop** work any time, but something that's already been sent can't be pulled back.
 
-While it works, Chrome pulls the Momentum tab to the front and then brings you back to the tool. Keep that Chrome window where you can see it. Each lead takes about 10 to 20 seconds.
+While it works, Chrome pulls the Momentum tab to the front and then brings you back to the tool. Keep that Chrome window where you can see it. Each lead takes about 7 to 10 seconds.
 
 **Call logs:** a call log records a call you made, so it is saved even if the person was contacted recently. Anyone Momentum marks as do-not-call is skipped and the rest are logged. If only one of a person's numbers is do-not-call, the call is logged against a number that may be called. If Momentum shows a warning for a lead, that lead is skipped with Momentum's message and the batch goes on.
 
-Don't be surprised if lots of leads get skipped for emails and texts: the rest had been contacted recently, had no email or cell, or were opted out. Skipping those is the tool doing its job.
+Don't be surprised if lots of leads get skipped for emails and texts: the rest had been contacted recently, had no email or no phone number that may be texted, or were opted out. Skipping those is the tool doing its job.
 
 ## The rules it follows for you
 
@@ -63,6 +63,10 @@ Don't be surprised if lots of leads get skipped for emails and texts: the rest h
 | Repeats | The same action for the same person is possible again 72 hours after it was done. Before that, and for any uncertain send, it stays blocked, even after a restart. `"repeat_after_hours": 0` makes it once only, for good. |
 | Confirming each action | After it clicks Send or Save, the tool looks in Contact History for the one new entry it just made: an outbound email (from this template, if one was used), a text starting with this message, or a call log with this result, from you, in the last few minutes. If it can't find exactly that, it marks it *uncertain* and holds the lead. |
 | Limits | No hourly, daily or batch-size cap of the tool's own: the whole selection is queued and done one at a time, a few seconds apart. If Momentum refuses something or shows a warning, the tool never clicks through it: that lead is skipped with Momentum's message and the batch goes on. If you ever want caps back, set `"enforce_limits": true` with `hourly_limit` and `daily_limit` in the config. |
+
+## Autopilot
+
+**Autopilot** in the top menu watches the "No Contact > 72 Hours" report every 5 minutes and follows up on each lead that newly enters it: your text, your email, then a call task for you. It starts in **Watch only**, which shows what it would send and sends nothing. To keep it working while your Mac is off, it can run on a cloud server or in the background on your Mac. Everything about it is in `ALWAYS-ON.md`.
 
 ## When something looks off
 
