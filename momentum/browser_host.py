@@ -87,6 +87,7 @@ class BrowserHost:
                     self._serve()
                 except Exception as exc:
                     self.error = str(exc).splitlines()[0][:300] if str(exc) else exc.__class__.__name__
+                    print(time.strftime("%Y-%m-%d %H:%M:%S"), "always-on browser:", self.error, flush=True)
                 finally:
                     self._close()
                 if not self.quit.is_set():
@@ -100,7 +101,7 @@ class BrowserHost:
         args = [f"--disable-extensions-except={self.extension}", f"--load-extension={self.extension}", "--no-first-run",
                 "--no-default-browser-check", "--disable-popup-blocking", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows", f"--window-size={VIEW['width']},{VIEW['height'] + 100}"]
-        args += self.extra_args + shlex.split(os.environ.get("MOMENTUM_BROWSER_ARGS", ""))
+        args += self.extra_args + shlex.split(os.environ.get("MOMENTUM_BROWSER_ARGS", "")) + list(self.config.get("browser_args") or [])
         if os.environ.get("MOMENTUM_BROWSER_NO_SANDBOX") == "1":  # some cloud containers have no user namespaces
             args.append("--no-sandbox")
         # Chromium (not branded Chrome): branded Chrome no longer loads an extension from the command line.
@@ -130,6 +131,7 @@ class BrowserHost:
         worker.evaluate("([base, token]) => chrome.storage.local.set({base, token})", [f"http://127.0.0.1:{self.port}", token])
         self._momentum_page()
         self.started, self.error = time.time(), ""
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "always-on browser started and paired with Momentum Bridge", flush=True)
 
     def _event(self, text):
         self.events = (self.events + [(time.time(), text[:200])])[-20:]

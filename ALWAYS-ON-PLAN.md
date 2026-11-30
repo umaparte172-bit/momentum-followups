@@ -16,9 +16,9 @@ Goal: a server (cloud or local PC) that checks "No Contact > 72 Hours" every few
 | Autopilot:<ul><li>report check every N minutes</li><li>`seen` table; the first read is the starting list</li><li>queue: text, then email, then call task</li><li>watch-only and live modes</li><li>sending hours, daily cap</li><li>burst hold for review</li><li>signed-out pause with alerts</li><li>resume after restart without repeats</li></ul> | `autopilot.py`, `service.run_single` |
 | Later steps don't count the earlier steps' own contact as "contact in the last 72 hours" | `udc._own_step` |
 | Always-on browser:<ul><li>Chromium with the extension, paired directly</li><li>keeps a Momentum tab open</li><li>restarts itself if it crashes</li><li>keeps the session cookies across restarts</li></ul> | `browser_host.py` |
-| Autopilot page:<ul><li>local, and password-protected for remote use</li><li>live browser screen for signing in, with click and type</li><li>settings, queue and activity</li></ul> | `autopilot.html`, `remote.py`, `server.py --always-on --headless --remote-port` |
-| Installers | `always-on-cloud.sh` (Ubuntu with systemd, Caddy HTTPS), `always-on-windows.ps1` (Scheduled Task), `always-on-mac.command` (launchd) |
-| Tests | `test_autopilot.py` (15), `test_always_on.py` (3, with the real extension in the tool's own browser against a mock Momentum) |
+| Autopilot section of the dashboard (one page, one section at a time):<ul><li>local, and password-protected for remote use</li><li>live browser screen for signing in, with click and type</li><li>settings in a side panel, queue and activity</li></ul> | `index.html`, `remote.py`, `server.py --always-on --headless --remote-port` |
+| Installers, each run for real in GitHub checks | `always-on-cloud.sh` (Ubuntu with systemd, Caddy HTTPS), `always-on-windows.ps1` (Scheduled Task; without a console it logs to `momentum.log`), `always-on-mac.command` (launchd) |
+| Tests | `test_autopilot.py` (41), `test_always_on.py` (10, the real extension in the tool's own browser against a mock Momentum, with a Watch-then-Live check), `test_autopilot_chrome.py` (2, through a normal Chrome), `test_every_control.py` (every dashboard control) |
 
 ## Already checked live (read-only, nothing saved)
 

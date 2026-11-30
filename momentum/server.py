@@ -1,4 +1,6 @@
 import argparse
+from pathlib import Path
+import sys
 import os
 import csv
 import io
@@ -94,7 +96,11 @@ def create_server(app, port=8765):
             if parsed.path == "/":
                 return self.reply(files("momentum").joinpath("index.html").read_text(encoding="utf-8").replace("__TOKEN__", app.token), content_type="text/html; charset=utf-8")
             if parsed.path == "/api/state":
-                return self.reply(app.snapshot())
+                state = app.snapshot()
+                host = getattr(app, "browser_host", None)
+                if host:
+                    state["always_on"] = host.status()  # the tool's own browser: running, restarts, last problem
+                return self.reply(state)
             if parsed.path == "/autopilot":
                 # Autopilot is part of the dashboard: an old link (or bookmark) opens it there.
                 self.send_response(303)
@@ -232,6 +238,10 @@ def main():
     parser.add_argument("--set-password", action="store_true", help="set the Autopilot page password, then exit")
     args = parser.parse_args()
     config = load_settings()
+    if sys.stdout is None or sys.stderr is None:
+        # Started without a console (a Windows service through pythonw): what it says goes to a log file instead.
+        log = open(Path(config["data_dir"]) / "momentum.log", "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = log
     if args.set_password:
         import getpass
         from .autopilot import Autopilot
@@ -241,7 +251,6 @@ def main():
             if password != getpass.getpass("Type it again: "):
                 raise SystemExit("The two passwords are different. Nothing was changed.")
         from .core import Ledger
-        from pathlib import Path
 
         class _App:  # just enough to reach the settings file
             pass

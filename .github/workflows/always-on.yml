@@ -78,8 +78,12 @@ jobs:
           for ($i = 0; $i -lt 120 -and -not (Test-Path $port); $i++) { Start-Sleep 1 }
           $p = Get-Content $port
           python -m momentum.setup_cli --crm demo.udccrm.com --account "Alex Morgan Rivera" --force
-          # Only for this check: the service's hidden browser is pointed at the fake Momentum.
-          [Environment]::SetEnvironmentVariable('MOMENTUM_BROWSER_ARGS', "--ignore-certificate-errors '--host-resolver-rules=MAP *.udccrm.com 127.0.0.1:$p'", 'User')
+          # Only for this check: the service's hidden browser is pointed at the fake Momentum (in its configuration,
+          # since a task that runs without anyone signed in does not get the user's environment variables).
+          $file = Join-Path $HOME '.momentum-followups\config.json'
+          $config = Get-Content $file -Raw | ConvertFrom-Json
+          $config | Add-Member -NotePropertyName browser_args -NotePropertyValue @('--ignore-certificate-errors', "--host-resolver-rules=MAP *.udccrm.com 127.0.0.1:$p") -Force
+          $config | ConvertTo-Json -Depth 10 | Set-Content -Path $file -Encoding utf8
       - name: Run the Windows installer
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File .\always-on-windows.ps1
@@ -91,8 +95,12 @@ jobs:
           }
           function Wait-Connected {
             for ($i = 0; $i -lt 120; $i++) { if (Test-Connected) { return } ; Start-Sleep 2 }
-            Get-ScheduledTask -TaskName 'Momentum Autopilot' | Format-List *
-            Get-ScheduledTaskInfo -TaskName 'Momentum Autopilot' | Format-List *
+            Get-ScheduledTaskInfo -TaskName 'Momentum Autopilot' | Format-List LastRunTime, LastTaskResult
+            Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*momentum*' -or $_.Name -like '*chrom*' } | Format-Table ProcessId, Name, CommandLine -AutoSize -Wrap
+            Get-NetTCPConnection -LocalPort 8765 -ErrorAction SilentlyContinue | Format-Table
+            try { (Invoke-WebRequest -Uri http://127.0.0.1:8765/api/state -UseBasicParsing -TimeoutSec 5).Content.Substring(0, 1500) } catch { Write-Host "state: $_" }
+            $log = Join-Path $HOME '.momentum-followups\momentum.log'
+            if (Test-Path $log) { Get-Content $log -Tail 80 } else { Write-Host 'No service log' }
             throw 'The service did not connect'
           }
           Wait-Connected
