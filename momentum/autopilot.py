@@ -355,8 +355,14 @@ class Autopilot:
             self.app.ledger.set_meta("autopilot:signout_alerted", "")
         self.signed_out_alerted, self.signed_out_since = False, None
         if self.session_since is None:
-            self.session_since = time.time()
-            self.log("", "", "session", "started", "Momentum is signed in")
+            # Kept across restarts of the tool: a restart does not end Momentum's session, so it is not a new one.
+            kept = float(self.app.ledger.get_meta("autopilot:session_since") or 0)
+            if kept:
+                self.session_since = kept
+            else:
+                self.session_since = time.time()
+                self.app.ledger.set_meta("autopilot:session_since", str(self.session_since))
+                self.log("", "", "session", "started", "Momentum is signed in")
 
     def where_to_sign_in(self):
         if getattr(self.app, "browser_host", None):
@@ -365,13 +371,18 @@ class Autopilot:
 
     def signed_out(self):
         """Momentum cannot be reached signed in. Alert once, and only when it lasts."""
-        if self.session_since is not None:
-            hours = (time.time() - self.session_since) / 3600
-            self.log("", "", "session", "ended", f"Momentum's session ended after {hours:.1f} hours")
-            self.app.ledger.set_meta("autopilot:last_session_hours", f"{hours:.1f}")
-            self.session_since = None
         self.state, self.detail = "signed_out", f"Momentum is signed out. {self.where_to_sign_in()}; new leads wait in the queue."
         self.signed_out_since = self.signed_out_since or time.time()
+        # The session counts as ended only when the sign-out lasts (as for the alert): a restart of the tool, the moment
+        # before Momentum Bridge reconnects, or one slow page is not the end of Momentum's session. Its length runs to
+        # the first failed read.
+        since = self.session_since or float(self.app.ledger.get_meta("autopilot:session_since") or 0) or None
+        if since is not None and time.time() - self.signed_out_since >= self.SIGN_IN_GRACE:
+            hours = (self.signed_out_since - since) / 3600
+            self.log("", "", "session", "ended", f"Momentum's session ended after {hours:.1f} hours")
+            self.app.ledger.set_meta("autopilot:last_session_hours", f"{hours:.1f}")
+            self.app.ledger.set_meta("autopilot:session_since", "")
+            self.session_since = None
         if not self.signed_out_alerted and self.app.ledger.get_meta("autopilot:signout_alerted"):
             self.signed_out_alerted = True  # already told before the tool restarted: once per sign-out is enough
         if not self.signed_out_alerted and time.time() - self.signed_out_since >= self.SIGN_IN_GRACE:

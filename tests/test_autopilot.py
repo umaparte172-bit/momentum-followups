@@ -603,6 +603,26 @@ class AutopilotTests(unittest.TestCase):
         self.pilot.keep_alive()  # signed in again while paused
         self.assertEqual(self.pilot.state, "paused")
 
+    def test_a_restart_of_the_tool_does_not_restart_the_session_clock(self):
+        self.pilot.tick()
+        started = self.pilot.session_since
+        self.pilot.session_since -= 3600  # an hour of Momentum session so far
+        self.app.ledger.set_meta("autopilot:session_since", str(self.pilot.session_since))
+        again = Application({**self.app.config}, factory=self.app.factory).autopilot  # the tool restarts
+        again.alert = lambda *a: None
+        again.in_hours = lambda now=None: True
+        self.world.signed_in = False
+        again.tick()  # its first check runs before Momentum Bridge has reconnected: a moment, not the end of the session
+        self.world.signed_in = True
+        again.tick()
+        self.assertAlmostEqual(again.session_since, started - 3600, delta=1)
+        self.assertEqual(sum(1 for l in again.snapshot()["log"] if l["step"] == "session" and l["status"] == "started"), 1, "one session, not two")
+        self.world.signed_in = False
+        again.SIGN_IN_GRACE = 0  # a sign-out that lasts
+        again.tick()
+        self.assertEqual(again.app.ledger.get_meta("autopilot:last_session_hours"), "1.0")
+        again.app.ledger.close()
+
     def test_a_custom_email_needs_a_subject(self):
         with self.assertRaises(ValueError):
             self.pilot.save({"email": {"template_id": "", "custom": {"subject": " ", "body": "Hi"}}})

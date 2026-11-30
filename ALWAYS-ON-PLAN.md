@@ -50,3 +50,18 @@ Run it in order. Each step lists what must be true before the next one starts. N
 | 8 | Sign in to Momentum on another device with the same account. | Note whether Autopilot gets signed out (one session per user). |
 
 If step 4 or step 5 shows anything unexpected, stop. Fix it and repeat steps 3 to 5 on another approved lead before going Live.
+
+## Live test results (Nov 30, 2026, the account owner's own Chrome, Momentum Bridge 1.17.1)
+
+| # | Result |
+|---|---|
+| 1 | Passed: signed in, Watch only. |
+| 2 | Passed: starting list of 828 leads; a check every 5 minutes after that. |
+| 3 | Passed on an approved lead put back in the queue (no lead entered the report on its own during the test): text, email and call task each "ready, nothing sent". |
+| 4 | Passed in 25 seconds: the text (to the lead's home number, its only number), the email and the call task, each confirmed from Contact History. First real call task. |
+| 5 | Passed: Scheduled Follow-up lists the call once (Prospecting, the next quarter hour, assigned to the account, with the note); the lead's other follow-ups untouched. |
+| 6 | Passed: the next check did nothing for that lead. |
+| 7 | Running: the session has held since it began, through several restarts of the tool. |
+| 8 | Not done yet. |
+
+Found and fixed during the test: the status stayed "signed out" after a good check; the starting list was shown as new leads; a Momentum tab left on the sign-in page while the session was alive was not brought back (Momentum Bridge 1.17.1 does); a restart of the tool, before Momentum Bridge reconnected, was logged as the end of the session (a session now ends only when the sign-out lasts 3 minutes, and its start is kept across restarts).
