@@ -69,14 +69,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: A fake Momentum (nothing real), and the configuration
+      - name: The configuration (the fake Momentum it is pointed at starts in the check step)
         shell: pwsh
         run: |
           python -m pip install -q '.[test]'
-          $port = Join-Path $env:RUNNER_TEMP 'mock-port.txt'
-          Start-Process python -ArgumentList @('tests/fake_momentum.py', $port) -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'mock.log') -WindowStyle Hidden
-          for ($i = 0; $i -lt 120 -and -not (Test-Path $port); $i++) { Start-Sleep 1 }
-          $p = Get-Content $port
+          # A fixed port: on Windows, GitHub ends the processes a step started when that step ends.
+          $p = 9443
           python -m momentum.setup_cli --crm demo.udccrm.com --account "Alex Morgan Rivera" --force
           # Only for this check: the service's hidden browser is pointed at the fake Momentum (in its configuration,
           # since a task that runs without anyone signed in does not get the user's environment variables).
@@ -90,6 +88,11 @@ jobs:
       - name: The service connects, serves the dashboard, and comes back after it stops
         shell: pwsh
         run: |
+          # A fake Momentum (nothing real), in this step so that it keeps running during the check.
+          $port = Join-Path $env:RUNNER_TEMP 'mock-port.txt'
+          Start-Process python -ArgumentList @('tests/fake_momentum.py', $port, '9443') -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'mock.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'mock-err.log') -WindowStyle Hidden
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $port); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path $port)) { Get-Content (Join-Path $env:RUNNER_TEMP 'mock-err.log'); throw 'The fake Momentum did not start' }
           function Test-Connected {
             try { $s = Invoke-RestMethod -Uri http://127.0.0.1:8765/api/state -TimeoutSec 5; return ($s.bridge.connected -and $s.bridge.account -eq 'Alex Morgan Rivera') } catch { return $false }
           }
@@ -98,7 +101,7 @@ jobs:
             Get-ScheduledTaskInfo -TaskName 'Momentum Autopilot' | Format-List LastRunTime, LastTaskResult
             Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*momentum*' -or $_.Name -like '*chrom*' } | Format-Table ProcessId, Name, CommandLine -AutoSize -Wrap
             Get-NetTCPConnection -LocalPort 8765 -ErrorAction SilentlyContinue | Format-Table
-            try { (Invoke-WebRequest -Uri http://127.0.0.1:8765/api/state -UseBasicParsing -TimeoutSec 5).Content.Substring(0, 1500) } catch { Write-Host "state: $_" }
+            try { $c = (Invoke-WebRequest -Uri http://127.0.0.1:8765/api/state -UseBasicParsing -TimeoutSec 5).Content; $c.Substring(0, [Math]::Min(1500, $c.Length)) } catch { Write-Host "state: $_" }
             $log = Join-Path $HOME '.momentum-followups\momentum.log'
             if (Test-Path $log) { Get-Content $log -Tail 80 } else { Write-Host 'No service log' }
             throw 'The service did not connect'

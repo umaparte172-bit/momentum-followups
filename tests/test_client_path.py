@@ -107,7 +107,7 @@ class MockMomentum:
         return SHELL
 
 
-def serve(crm):
+def serve(crm, port=0):
     """The mock on a local HTTPS port (throwaway test certificate): tabs the extension opens reach it too."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -124,7 +124,7 @@ def serve(crm):
 
         do_GET = do_POST = answer
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(Path(__file__).with_name("mock_tls.pem"))
     server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
