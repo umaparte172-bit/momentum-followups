@@ -1,4 +1,5 @@
 import argparse
+import os
 import csv
 import io
 import json
@@ -234,9 +235,11 @@ def main():
     if args.set_password:
         import getpass
         from .autopilot import Autopilot
-        password = getpass.getpass("New Autopilot page password (at least 10 characters): ")
-        if password != getpass.getpass("Type it again: "):
-            raise SystemExit("The two passwords are different. Nothing was changed.")
+        password = os.environ.get("MOMENTUM_DASHBOARD_PASSWORD", "")  # unattended installs (and the automated check)
+        if not password:
+            password = getpass.getpass("New dashboard password (at least 10 characters): ")
+            if password != getpass.getpass("Type it again: "):
+                raise SystemExit("The two passwords are different. Nothing was changed.")
         from .core import Ledger
         from pathlib import Path
 

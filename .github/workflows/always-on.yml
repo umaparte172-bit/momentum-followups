@@ -1,0 +1,105 @@
+name: Always-on installers
+
+# The cloud installer (Ubuntu) and the Windows installer, run for real on fresh machines: each installs the tool as a
+# service that starts by itself, the service connects to a fake Momentum through its own hidden browser, the dashboard
+# answers (on the cloud behind its password), and the service comes back by itself after it is stopped.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  cloud:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      # Python for the fake Momentum only. The installer runs under sudo, which keeps the system's own Python
+      # (Ubuntu 22.04: 3.10, so the installer has to bring in 3.11 itself, as on a fresh server).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: A fake Momentum (nothing real)
+        run: |
+          python -m venv /tmp/fake && /tmp/fake/bin/python -m pip install -q '.[test]'
+          /tmp/fake/bin/python tests/fake_momentum.py "$RUNNER_TEMP/mock-port.txt" > "$RUNNER_TEMP/mock.log" 2>&1 &
+          for i in $(seq 1 120); do [ -s "$RUNNER_TEMP/mock-port.txt" ] && break; sleep 1; done
+          [ -s "$RUNNER_TEMP/mock-port.txt" ] || { cat "$RUNNER_TEMP/mock.log"; exit 1; }
+          echo "PORT=$(cat "$RUNNER_TEMP/mock-port.txt")" >> "$GITHUB_ENV"
+      - name: Run the cloud installer (no domain, as on a server reached through an SSH tunnel)
+        run: |
+          sudo env MOMENTUM_CRM=demo.udccrm.com MOMENTUM_ACCOUNT="Alex Morgan Rivera" MOMENTUM_DASHBOARD_PASSWORD="a long check password" \
+            MOMENTUM_BROWSER_ARGS="--ignore-certificate-errors '--host-resolver-rules=MAP *.udccrm.com 127.0.0.1:$PORT'" \
+            bash always-on-cloud.sh
+          systemctl is-active momentum-autopilot
+          /opt/momentum/.venv/bin/python --version
+      - name: The service connects, serves the dashboard behind its password, and comes back after it stops
+        run: |
+          set -euo pipefail
+          connected() { curl -fs -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/api/state -o state.json && python3 -c "import json, sys; b = json.load(open('state.json'))['bridge']; sys.exit(0 if b['connected'] and b['account'] == 'Alex Morgan Rivera' else 1)"; }
+          wait_connected() { for i in $(seq 1 120); do if connected; then return 0; fi; sleep 2; done; sudo journalctl -u momentum-autopilot --no-pager | tail -60; return 1; }
+          wait_connected
+          echo "Connected to Momentum through its own hidden browser"
+          # The password page, then the dashboard with Autopilot behind it.
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8766/)
+          [ "$code" = "303" ]
+          curl -s -c jar.txt -o /dev/null -d "password=a+long+check+password" http://127.0.0.1:8766/login
+          curl -fs -b jar.txt http://127.0.0.1:8766/ -o dashboard.html
+          grep -q 'id="autopilot"' dashboard.html
+          curl -fs -b jar.txt -X POST -H "X-Requested-With: momentum" -H "Content-Type: application/json" -d '{}' http://127.0.0.1:8766/api/autopilot/state -o pilot.json
+          python3 -c "import json; d = json.load(open('pilot.json')); assert d['host']['running'], d['host']; print('Autopilot:', d['state'], d['detail'])"
+          echo "Dashboard and Autopilot answer behind the password"
+          # Wrong password is refused.
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -d 'password=wrong' http://127.0.0.1:8766/login)" = "401" ]
+          # systemd brings it back.
+          sudo pkill -f "momentum.server --always-on" || true
+          sleep 15
+          wait_connected
+          echo "It came back by itself"
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: A fake Momentum (nothing real), and the configuration
+        shell: pwsh
+        run: |
+          python -m pip install -q '.[test]'
+          $port = Join-Path $env:RUNNER_TEMP 'mock-port.txt'
+          Start-Process python -ArgumentList @('tests/fake_momentum.py', $port) -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'mock.log') -WindowStyle Hidden
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $port); $i++) { Start-Sleep 1 }
+          $p = Get-Content $port
+          python -m momentum.setup_cli --crm demo.udccrm.com --account "Alex Morgan Rivera" --force
+          # Only for this check: the service's hidden browser is pointed at the fake Momentum.
+          [Environment]::SetEnvironmentVariable('MOMENTUM_BROWSER_ARGS', "--ignore-certificate-errors '--host-resolver-rules=MAP *.udccrm.com 127.0.0.1:$p'", 'User')
+      - name: Run the Windows installer
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\always-on-windows.ps1
+      - name: The service connects, serves the dashboard, and comes back after it stops
+        shell: pwsh
+        run: |
+          function Test-Connected {
+            try { $s = Invoke-RestMethod -Uri http://127.0.0.1:8765/api/state -TimeoutSec 5; return ($s.bridge.connected -and $s.bridge.account -eq 'Alex Morgan Rivera') } catch { return $false }
+          }
+          function Wait-Connected {
+            for ($i = 0; $i -lt 120; $i++) { if (Test-Connected) { return } ; Start-Sleep 2 }
+            Get-ScheduledTask -TaskName 'Momentum Autopilot' | Format-List *
+            Get-ScheduledTaskInfo -TaskName 'Momentum Autopilot' | Format-List *
+            throw 'The service did not connect'
+          }
+          Wait-Connected
+          Write-Host 'Connected to Momentum through its own hidden browser'
+          $page = Invoke-WebRequest -Uri http://127.0.0.1:8765/ -UseBasicParsing
+          if ($page.Content -notmatch 'id="autopilot"') { throw 'The dashboard has no Autopilot' }
+          Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*momentum.server --always-on*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+          Start-Sleep 20
+          Wait-Connected
+          Write-Host 'It came back by itself'

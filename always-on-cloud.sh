@@ -44,8 +44,18 @@ if ! run_as -m momentum.setup_cli --check >/dev/null 2>&1; then
   run_as -m momentum.setup_cli --crm "$CRM" --account "$ACCOUNT" --force
 fi
 echo "Choose the password for your dashboard (you will use it from your phone or laptop)."
-run_as -m momentum.server --set-password
+if [ -n "${MOMENTUM_DASHBOARD_PASSWORD:-}" ]; then
+  sudo -u momentum env MOMENTUM_HOME="$DATA" MOMENTUM_DASHBOARD_PASSWORD="$MOMENTUM_DASHBOARD_PASSWORD" "$APP/.venv/bin/python" -m momentum.server --set-password
+else
+  run_as -m momentum.server --set-password
+fi
 
+# Only for the automated check (a fake Momentum): extra browser settings passed through to the service.
+EXTRA_ENV=""
+if [ -n "${MOMENTUM_BROWSER_ARGS:-}" ]; then
+  EXTRA_ENV="
+Environment=\"MOMENTUM_BROWSER_ARGS=${MOMENTUM_BROWSER_ARGS}\""
+fi
 # Without a domain the page is reachable only through an SSH tunnel (127.0.0.1), so its cookie cannot require HTTPS.
 EXTRA=""
 [ -n "$DOMAIN" ] || EXTRA=" --insecure-cookie"
@@ -60,7 +70,7 @@ Wants=network-online.target
 [Service]
 User=momentum
 Environment=MOMENTUM_HOME=$DATA
-Environment=PLAYWRIGHT_BROWSERS_PATH=$APP/browsers
+Environment=PLAYWRIGHT_BROWSERS_PATH=$APP/browsers$EXTRA_ENV
 ExecStart=$APP/.venv/bin/python -m momentum.server --always-on --headless --remote-port 8766$EXTRA
 Restart=always
 RestartSec=10
