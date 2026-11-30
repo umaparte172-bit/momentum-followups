@@ -42,9 +42,11 @@ if ($LASTEXITCODE -ne 0) {
   if ($LASTEXITCODE -ne 0) { throw 'The Momentum address or name was not accepted (see above). Run this again.' }
 }
 
-# Starts with Windows as this user, signed in or not, and is restarted if it stops.
+# Starts with Windows as this user, signed in or not. Windows does not restart a task whose program stopped or
+# crashed, so a third trigger looks every minute: it starts the tool again if it is not running (never a second copy).
 $action = New-ScheduledTaskAction -Execute $pyw -Argument '-m momentum.server --always-on --headless' -WorkingDirectory $app
-$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"))
+$everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"), $everyMinute)
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 999 `
   -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
