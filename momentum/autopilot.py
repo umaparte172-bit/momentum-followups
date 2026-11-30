@@ -304,12 +304,17 @@ class Autopilot:
             return min(interval, 120)
         self.signed_in()
         self.failures = 0
+        if self.state in ("signed_out", "error"):
+            self.state = "watching"  # a good read: no longer signed out (a sign-out while working on a lead sets it again)
         if not self.last_sync or int(self.last_sync // 86400) != int(time.time() // 86400):
             self._db("DELETE FROM autopilot_log WHERE at < ?", (time.time() - 90 * 86400,))  # activity is kept 90 days
         self.last_sync = time.time()
-        before = self.counts()["seen"]
+        before, first = self.counts()["seen"], not self.baseline_done()
         self.record(leads)
-        self.checks = (self.checks + [{"at": self.last_sync, "leads": len(leads), "new": self.counts()["seen"] - before}])[-12:]
+        check = {"at": self.last_sync, "leads": len(leads), "new": self.counts()["seen"] - before}
+        if first and self.baseline_done():
+            check.update(new=0, baseline=True)  # the starting list: not new leads
+        self.checks = (self.checks + [check])[-12:]
         self.work()
         if self.state not in ("signed_out", "error"):
             self.state = "watching"
@@ -330,6 +335,9 @@ class Autopilot:
         try:
             self.read_report()
             self.signed_in()  # also while paused or off: a later sign-out is alerted again
+            if self.state == "signed_out":
+                self.state = "off" if not self.settings["enabled"] else "paused"
+                self.detail = "Autopilot is off" if not self.settings["enabled"] else "Paused"
             self.detail += "; Momentum session kept active"
         except Exception as exc:
             if self._signed_out(exc):

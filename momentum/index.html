@@ -1008,7 +1008,7 @@ stage();
     if (!dirty && !$('ap-panel').classList.contains('show') && !$('ap-panel').classList.contains('showing')) fillForm(s.settings, s.choices);
 
     $('ap-checks').innerHTML = (s.checks || []).length
-      ? `<table class="table table-sm mb-0"><tbody>${s.checks.map(c => `<tr><td class="text-muted-up">${esc(when(c.at))}</td><td>${c.leads} leads</td><td class="text-end">${c.new ? badge('good', c.new + ' new') : '<span class="text-muted-up">nothing new</span>'}</td></tr>`).join('')}</tbody></table>`
+      ? `<table class="table table-sm mb-0"><tbody>${s.checks.map(c => `<tr><td class="text-muted-up">${esc(when(c.at))}</td><td>${c.leads} leads</td><td class="text-end">${c.baseline ? '<span class="text-muted-up">starting list</span>' : c.new ? badge('good', c.new + ' new') : '<span class="text-muted-up">nothing new</span>'}</td></tr>`).join('')}</tbody></table>`
       : empty('arrow-repeat', 'No check yet', 'The first check records the starting list.');
     $('ap-queue').innerHTML = (s.queue || []).length
       ? `<table class="table table-sm mb-0"><tbody>${s.queue.map(q => `<tr><td>${esc(q.name)}</td><td class="text-end">${badge(STATUS[q.state] || 'soft', q.state === 'new' ? 'waiting' : q.state)}</td></tr>`).join('')}</tbody></table>`

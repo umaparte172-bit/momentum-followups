@@ -357,7 +357,8 @@ class AutopilotTests(unittest.TestCase):
         self.pilot.save({"mode": "watch"})
         self.pilot.tick()
         checks = self.pilot.snapshot()["checks"]
-        self.assertEqual([c["new"] for c in checks], [1, 5])
+        self.assertEqual([c["new"] for c in checks], [1, 0])
+        self.assertTrue(checks[1].get("baseline"), "the first check is the starting list, not 5 new leads")
         self.world.signed_in = False
         self.pilot.tick()
         alert = next(a for a in self.pilot.alerts if "sign in again" in a[0])
@@ -584,6 +585,23 @@ class AutopilotTests(unittest.TestCase):
         self.app.config.update(daily_limit=0)  # the next day
         self.pilot.tick()
         self.assertEqual([d for d in self.world.done if d[0] == "190"], [("190", "text"), ("190", "email"), ("190", "task")])
+
+    def test_the_status_is_right_after_signing_back_in_and_the_starting_list_is_not_new_leads(self):
+        self.world.signed_in = False
+        self.pilot.tick()
+        self.assertEqual(self.pilot.state, "signed_out")
+        self.world.signed_in = True
+        self.pilot.tick()  # the first good read: the starting list
+        self.assertEqual(self.pilot.state, "watching", "no longer shown as signed out")
+        first = self.pilot.snapshot()["checks"][0]
+        self.assertTrue(first.get("baseline"))
+        self.assertEqual(first["new"], 0, "the starting list is not shown as new leads")
+        self.world.signed_in = False
+        self.pilot.tick()
+        self.pilot.pause(True)
+        self.world.signed_in = True
+        self.pilot.keep_alive()  # signed in again while paused
+        self.assertEqual(self.pilot.state, "paused")
 
     def test_a_custom_email_needs_a_subject(self):
         with self.assertRaises(ValueError):
