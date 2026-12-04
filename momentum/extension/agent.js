@@ -223,6 +223,21 @@
     if (!text) { const item = el.closest('.input-item, .form-group'); const l = item && item.querySelector('label, .input_lbl, .label'); if (l) text = l.textContent; }
     return clean(text || el.getAttribute('placeholder') || el.getAttribute('title') || '').slice(0, 80);
   }
+  // Label -> shown value for the lead page's own fields (read only). Passwords, files and hidden fields are never read.
+  function leadFields(d) {
+    const out = {};
+    try {
+      const vis = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      for (const el of d.querySelectorAll('select, input, textarea')) {
+        if (Object.keys(out).length >= 80) break;
+        if (/^(hidden|password|file|button|submit|reset|image|checkbox|radio)$/i.test(el.type || '') || !vis(el)) continue;
+        const label = labelOf(d, el).replace(/[:*]\s*$/, '').trim();
+        const value = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? clean(el.selectedOptions[0].text) : '') : clean(el.value);
+        if (label && label.length <= 50 && value && !/^(select|choose|--)/i.test(value) && !(label in out)) out[label] = value.slice(0, 200);
+      }
+    } catch (e) { /* a page without fields: nothing to add */ }
+    return out;
+  }
   function taskFields(d) {
     const vis = el => el.type !== 'hidden' && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
     return [...d.querySelectorAll('select[name], input[name], textarea[name]')]
@@ -297,6 +312,9 @@
         lastName: nameField(d, /last\s*_?name$/i),
         name: clean((d.body.innerText || '').split('\n')[0]),
         history: rows,
+        // The lead page's labelled fields (status, vehicle, source, appointment...), for the AI review. The tool keeps
+        // only the kinds of field a follow-up needs and drops anything personal before anything leaves the computer.
+        fields: leadFields(d),
         // Planned tasks (Scheduled Follow-up panel): read separately, so a newly created call task can be confirmed.
         scheduled: [...historyDoc().querySelectorAll('table.rowtable tr')].filter(r => r.querySelector('img[src*="sched_followup"]')).map(r => clean(r.innerText))
       };

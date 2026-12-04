@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .core import eligible, fingerprint
+from .core import LeadExcluded, eligible, fingerprint
 
 
 class Demo:
@@ -25,15 +25,34 @@ class Demo:
         return [{"id": "follow-up", "name": "Vehicle follow-up"}, {"id": "check-in", "name": "Quick check-in"}]
 
     def leads(self):
-        return [dict(id=str(i), name=f"Demo Lead {i}", email=f"lead{i}@example.com", assigned_to="Demo User", opt_out=i % 10 == 3, report_eligible=True, recent_email=False, age_hours=(i * 17) % 200 + 10, action="Text Message (SMS)") for i in range(1, self.config.get("demo_leads", 50)+1)]
+        from . import demo_scenarios
+        # The AI review's demo customers first (each with a Contact History), then plain demo leads.
+        return demo_scenarios.leads(demo_scenarios.zone(self.config)) + [
+            dict(id=str(i), name=f"Demo Lead {i}", email=f"lead{i}@example.com", assigned_to="Demo User", opt_out=i % 10 == 3, report_eligible=True,
+                 recent_email=False, recent_text=False, to=f"(555) 020-{i:04d}", phone_opt_out=False, age_hours=(i * 17) % 200 + 10,
+                 action="Text Message (SMS)") for i in range(1, self.config.get("demo_leads", 50)+1)]
+
+    def channel_options(self, leads, more=()):
+        return {"sms_templates": [{"id": "follow-up", "name": "Vehicle follow-up"}, {"id": "check-in", "name": "Quick check-in"}], "call_options": {}}
+
+    def ai_context(self, lead_id):
+        from . import demo_scenarios
+        zone = demo_scenarios.zone(self.config)
+        return demo_scenarios.context(lead_id, zone) or {"history": [], "fields": {}, "report_row": None,
+                                                         "parse_when": lambda text: demo_scenarios.parse_when(text, zone)}
 
     def inspect(self, lead_id):
         lead = next(x for x in self.leads() if x["id"] == lead_id)
+        lead["channel"] = self.config.get("channel", "email")
         check = self.config.get("template_id") == "check-in"
-        custom = self.config.get("custom")
+        custom = (self.config.get("custom_by_lead") or {}).get(str(lead_id)) or self.config.get("custom")
         if custom:
             from .core import personalize
-            return {**lead, "subject": personalize(custom["subject"], lead, "Demo User"), "body": personalize(custom["body"], lead, "Demo User")}
+            return {**lead, "subject": personalize(custom.get("subject", ""), lead, "Demo User") if lead["channel"] == "email" else "",
+                    "body": personalize(custom["body"], lead, "Demo User")}
+        if lead["channel"] == "text":
+            first = lead["name"].split(" ")[0]
+            return {**lead, "subject": "", "body": f"Hi {first}, " + ("how can I help today?" if check else "are you still looking for your next vehicle?") + " - Demo"}
         return {**lead, "subject": "A quick check-in" if check else "Following up on your vehicle search", "body": f"Hi {lead['name']},\n\n" + ("How can I help today?" if check else "Are you still looking for your next vehicle?") + "\n\nDemo User"}
 
     def send(self, message):
@@ -173,8 +192,8 @@ class Momentum:
         lead = self._lead(lead_id)
         if eligible(lead, self.config["account_name"]):
             return lead
-        if self.config.get("custom"):
-            raise ValueError("Custom messages need the Momentum Bridge connection")
+        if self.config.get("custom") or (self.config.get("custom_by_lead") or {}).get(str(lead_id)):
+            raise LeadExcluded("Custom and AI-reviewed messages need the Momentum Bridge connection", lead)
         self.require("history_entry", "history_sender", "history_recipient", "history_subject", "email_button", "template_select", "template_ready", "recipient", "subject", "body")
         self.history_before = self.page.locator(self.s["history_entry"]).all_text_contents()
         self.page.locator(self.s["email_button"]).click()

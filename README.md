@@ -17,6 +17,8 @@ This is a small tool that works your follow-up list for you, one lead at a time,
 - Queues the whole selection with no hourly, daily or batch-size cap of its own, a few seconds apart (`"enforce_limits": true` brings caps back).
 - Shows sent, skipped and failed, with the reason, and exports to CSV.
 - Has a dry-run mode that does everything except click Send.
+- **AI review** (build 0.18.0): before sending an email or text, an AI reads each lead's Contact History and the chosen message and proposes *Use template*, *Rewrite*, *Skip* or *Flag for review*, with the reason. You edit or leave out any lead before the usual Dry run and Send; the results show each decision and the exact message. Works with any platform's API key (OpenRouter, Gemini, OpenAI, Anthropic, and others); only the fields a follow-up needs are sent, with personal details removed. See CLIENT-GUIDE.md, *AI review*.
+- Warns before Momentum's own session limit: the expected sign-out time shows next to *Connected to Momentum*, with an alert 15 minutes before.
 
 The interface runs on your own computer at `http://127.0.0.1:8765`. Opening `momentum/index.html` straight from disk (or adding `?demo`) shows sample data only and can't send anything.
 
@@ -80,6 +82,7 @@ The settings you're most likely to change: `account_name` (must match the name M
 |---|---|
 | Whose leads | Anyone in the report (build 0.13.0 and later, at the account owner's request), through Momentum's own screens and permissions. A lead Momentum does not allow is skipped with that reason. `"lead_scope": "mine"` in the config puts the Sales Person 1 restriction back. |
 | Opt-outs | Email: skips a lead if Momentum marks its email as opted out or bad, on the lead page or on the email screen. Text and call: skips a number marked do-not-text or do-not-call (the `dont`/`bad` flags on the lead page), and leads with no phone. Texts go to the first number that may be texted: cell, then home, then work. |
+| "Don't contact" notes | A note in Contact History, or the customer's own message, that rules out contact ("Don't contact", "Do not call", "STOP", "no me llamen"…) skips the lead for the kinds of contact it names, until the customer writes in again or staff note "OK to call again". |
 | Contact in the last 72 hours | Calls, texts, emails, visits and appointments count. Notes, status changes, alerts and reminders don't (change this with `ignore_contact_methods`). Future-dated tasks never count. A contact time it can't read counts as a *recent* contact, so the lead is skipped. |
 | Email in the last 72 hours | Skips the lead. |
 | Duplicates | The same action for the same person is possible again 72 hours after it was done. Before that, and for any uncertain send, it stays blocked, even after a restart. `"repeat_after_hours": 0` makes it once only, for good. |

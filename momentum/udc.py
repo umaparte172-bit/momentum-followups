@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .adapters import Momentum
-from .core import LeadExcluded, eligible, required_owner, fingerprint
+from .core import LeadExcluded, do_not_contact, eligible, required_owner, fingerprint
 
 EMAIL_METHOD = re.compile(r"e-?mail", re.I)
 TEXT_METHOD = re.compile(r"text message|\bsms\b", re.I)
@@ -77,6 +77,7 @@ class MomentumUDC(Momentum):
         # Report rows Autopilot read minutes ago, so each step's checks see the report's last contact date too.
         self.report = {str(k): dict(v, fresh=True) for k, v in (config.get("report_rows") or {}).items()}
         self.history_before = []
+        self.contexts = {}
 
     # --- navigation -------------------------------------------------------------------------
     def shell(self):
@@ -217,7 +218,20 @@ class MomentumUDC(Momentum):
         return bool(own) and squash(h["text"]) in {squash(x) for x in own}
 
     def _lead(self, lead_id):
-        return self._assemble(lead_id, self._read_lead(lead_id))
+        raw = self._read_lead(lead_id)
+        # Kept for the AI review of this lead (read only; the AI module drops anything personal before it is sent).
+        self.contexts[str(lead_id)] = {"history": raw.get("history") or [], "fields": raw.get("fields") or {},
+                                       "report_row": self.report.get(str(lead_id))}
+        return self._assemble(lead_id, raw)
+
+    def ai_context(self, lead_id):
+        """The CRM history and lead-page fields read for this lead just now, and how to read its dates."""
+        context = self.contexts.get(str(lead_id))
+        return {**context, "parse_when": self._when} if context else None
+
+    def _custom_message(self, lead_id):
+        """This lead's own message: the batch's custom message, or the one approved for this lead in an AI review."""
+        return (self.config.get("custom_by_lead") or {}).get(str(lead_id)) or self.config.get("custom")
 
     def _read_lead(self, lead_id):
         self._open_lead(lead_id)
@@ -263,7 +277,8 @@ class MomentumUDC(Momentum):
         texts = [self._when(h["when"]) for h in history if TEXT_METHOD.search(h["method"])]
         recent_text = any(t is None or now - t < timedelta(hours=72) for t in texts)
         name = (row or {}).get("name") or raw.get("name", "")
-        return dict(id=str(lead_id), name=name, email=email, assigned_to=assigned, opt_out=opt_out,
+        dnc = do_not_contact(history if isinstance(history, list) else [], self._when)
+        return dict(id=str(lead_id), name=name, email=email, assigned_to=assigned, opt_out=opt_out, do_not_contact=dnc,
                     report_eligible=report_eligible, recent_email=recent_email, recent_text=recent_text, contact_note=contact_note,
                     phones=raw.get("phones", []), history_read=isinstance(history, list), scheduled=raw.get("scheduled") or [],
                     first_name=raw.get("first_name", ""), last_name=raw.get("last_name", ""))
@@ -291,8 +306,9 @@ class MomentumUDC(Momentum):
         lead = self._lead(lead_id)
         if eligible(lead, required_owner(self.config)):
             return lead
-        if self.config.get("custom"):
-            raise ValueError("Custom messages need the Momentum Bridge connection")
+        if self._custom_message(lead_id):
+            # Skipped, not retried: this connection cannot type a lead's own message.
+            raise LeadExcluded("Custom and AI-reviewed messages need the Momentum Bridge connection", lead)
         self.history_before = [h["text"] for h in self._history()]
         comp = self._open_composer()
         comp.locator(self.s["template_select"]).select_option(value=str(self.config["template_id"]))
@@ -362,7 +378,10 @@ class MomentumUDC(Momentum):
             return bool(CALL_METHOD.search(h["method"]) and brackets(f"[{message['call_result_name']}]") in brackets(h["text"]))
         if not EMAIL_METHOD.search(h["method"]):
             return False
-        name = self.config.get("template_name")
+        # A lead with its own message (written, or approved in an AI review) goes out without the saved template: its row
+        # names no template, or "-", whatever the batch's template is.
+        own = message is not None and message.get("id") is not None and self._custom_message(message["id"])
+        name = None if own else self.config.get("template_name")
         found = re.search(r"Template:\s*(.+)$", h["text"])
         return not (name and found and found.group(1).strip().lower() != name.strip().lower())
 

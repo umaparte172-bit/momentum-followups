@@ -225,7 +225,7 @@ def act(page, ids, channel="email", dry=False, test=False, preview=True):
 def test_the_clients_exact_steps_send_through_the_real_extension(desk):
     page, app, crm = desk
     assert page.locator(".lead").count() == 8  # every report row for this account, none of anybody else's
-    assert page.locator("#bridge-old").is_hidden() and "extension 1.17.1" in page.locator("#build").inner_text()
+    assert page.locator("#bridge-old").is_hidden() and "extension 1.18.0" in page.locator("#build").inner_text()
     assert act(page, ["1"], dry=True) == {"1": "dry-run"} and crm.sent == []
     # No single test first, and no preview needed: straight from the selection to the batch.
     assert act(page, ["1"], preview=False) == {"1": "sent"} and crm.sent == [("1", "Email Outbound")]
@@ -336,7 +336,7 @@ def test_a_long_preview_does_not_expire_while_it_is_being_read(tmp_path):
         while not (state := app.preview_result(owner, job))["done"]:
             assert time.monotonic() < deadline
             time.sleep(0.05)
-        assert len(state["preview"]["messages"]) == 120 and state["preview"]["expires"] - time.time() > 7000
+        assert len(state["preview"]["messages"]) == 125 and state["preview"]["expires"] - time.time() > 7000
     finally:
         app.ledger.close()
 

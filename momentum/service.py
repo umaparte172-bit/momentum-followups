@@ -6,6 +6,9 @@ import re
 import secrets
 import threading
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 from . import VERSION
@@ -13,7 +16,7 @@ from .adapters import adapter, live_adapter, playwright_adapter, Momentum
 from .bridge import get_bridge
 from .bridge_adapter import MomentumRefused, NotSent
 from .full_report import FullReport
-from .core import CHANNELS, LeadExcluded, Ledger, eligible, required_owner, fingerprint, placeholders, send_key
+from .core import CHANNELS, LeadExcluded, Ledger, eligible, required_owner, fingerprint, personalize, placeholders, send_key
 
 # A step held back because an earlier attempt at it was clicked but never confirmed (or interrupted): not a plain skip.
 UNRESOLVED_ATTEMPT = "Unresolved earlier attempt: check Contact History, then resolve it on the dashboard"
@@ -35,6 +38,9 @@ MAX_FAILURES_IN_A_ROW = 3
 OUTAGE_WAIT = 60
 QUICK_READY, QUICK_LOOKED, QUICK_MINIMUM = 10, 40, 25  # quick start: read this many ready messages, look at most at this many people
 SHOWN_ROWS = 500  # the dashboard shows this many of a very long preview or run; the rest is kept and counted
+AI_PARALLEL = 3  # leads the AI reviews at the same time (free keys allow about 10 to 20 requests a minute)
+AI_REVIEW_MAX = 200  # leads in one AI review (free keys allow from 50 to a few hundred requests a day)
+AI_REVIEW_TTL = 4 * 3600  # an AI review stays usable for Dry run and then the live send for this long
 
 
 def valid_id(lead_id):
@@ -42,9 +48,14 @@ def valid_id(lead_id):
 
 
 class Application:
-    def __init__(self, config, factory=adapter):
+    def __init__(self, config, factory=adapter, ai_factory=None):
         self.config = copy.deepcopy(config)
         self.factory = factory
+        from . import ai
+        self.ai_factory = ai_factory  # tests give a stand-in for the AI platform
+        self.ai_settings = ai.load_settings(config["data_dir"])
+        self.ai_reviews = {}
+        self.ai_busy = False  # the AI step of a review (after Momentum was read): the dashboard shows it as busy
         self.ledger = Ledger(Path(config["data_dir"]) / "sends.sqlite", config.get("repeat_after_hours", 0))
         self.ledger.recover()
         self.operation = threading.Lock()
@@ -97,7 +108,10 @@ class Application:
     def load(self, owner):
         self._enter_operation()
         try:
+            if self.ai_busy:
+                raise ValueError("Another CRM operation is running: the AI review is still working")
             self.previews.pop(owner, None)
+            self.ai_reviews.pop(owner, None)
             self.reports.pop(owner, None)
             self.full_current = False  # until this sync succeeds, the full report on screen is from an earlier one
             with self.factory(self.config) as crm:
@@ -129,7 +143,10 @@ class Application:
             names = {x["id"]: x["name"] for x in leads}
             if self.full and required_owner(self.config) is None:
                 names.update((p["id"], p["name"]) for p in self.full.people if valid_id(p["id"]))
-            self.reports[owner] = {"ids": set(names), "names": names, "templates": templates, **options}
+            # Each lead's report status and last action, for the AI review (the report is the current CRM view).
+            rows = {p["id"]: {"status": p.get("status"), "action": p.get("action")} for p in (self.full.people if self.full else [])}
+            rows.update({x["id"]: {"status": x.get("status"), "action": x.get("action")} for x in leads})
+            self.reports[owner] = {"ids": set(names), "names": names, "templates": templates, "rows": rows, **options}
             return {"leads": leads, "templates": templates, **options, "counts": counts, "my_templates": self.my_templates()}
         finally:
             self.operation.release()
@@ -220,7 +237,8 @@ class Application:
             name = next(t["name"] for t in choices if t["id"] == template)
         return report, ids, template, name, channel, extra
 
-    def preview(self, owner, ids, template, channel="email", call=None, quick=False, custom=None):
+    def preview(self, owner, ids, template, channel="email", call=None, quick=False, custom=None, contexts=None):
+        """contexts: a dict to fill with each ready lead's CRM history and fields (for the AI review)."""
         self._enter_operation()
         try:
             # A failed request must invalidate the previous approval, too.
@@ -288,6 +306,8 @@ class Application:
                         raise ValueError("The text message is empty")
                     lead["channel"] = channel
                     ready += not lead["exclusion"]
+                    if contexts is not None and not lead["exclusion"] and hasattr(crm, "ai_context"):
+                        contexts[lead["id"]] = crm.ai_context(lead_id)
                     messages.append(lead)
             # A long list takes long to read through, and every lead is rechecked before its send anyway.
             ttl = max(config["preview_ttl_seconds"], 60 * len(ids)) if len(ids) > 15 else config["preview_ttl_seconds"]
@@ -300,10 +320,22 @@ class Application:
                 self.job = "Ready"
             self.operation.release()
 
-    def start_preview(self, owner, ids, template, channel="email", call=None, quick=False, custom=None):
-        """Previews in the background: the full list takes over an hour, longer than a browser keeps one request open."""
-        if self.operation.locked() and not self.autopilot_using:
+    def start_preview(self, owner, ids, template, channel="email", call=None, quick=False, custom=None, ai_review=False):
+        """Previews in the background: the full list takes over an hour, longer than a browser keeps one request open.
+        With ai_review, each lead that passes the tool's own checks is also read by the AI (see review_with_ai)."""
+        if (self.operation.locked() and not self.autopilot_using) or self.ai_busy:
             raise ValueError("Another CRM operation is running")
+        # A new preview replaces an earlier AI review: only the latest one can be approved. (Stop is cleared by preview()
+        # itself once it holds Momentum, never here: a Stop pressed for an Autopilot step still holds.)
+        self.ai_reviews.pop(owner, None)
+        if ai_review:
+            if channel not in ("email", "text"):
+                raise ValueError("The AI review is for emails and texts")
+            if not self.ai_settings.get("api_key"):
+                raise ValueError("Add an AI API key in AI settings first")
+            if isinstance(ids, list) and len(ids) > AI_REVIEW_MAX:
+                raise ValueError(f"Review at most {AI_REVIEW_MAX} leads at a time with the AI")
+            self.ai_reviews.pop(owner, None)
         job = {"id": secrets.token_urlsafe(16), "done": False, "result": None, "error": None}
         if len(self.preview_jobs) >= 50:
             self.preview_jobs.clear()
@@ -311,7 +343,20 @@ class Application:
 
         def work():
             try:
-                job["result"] = self.preview(owner, ids, template, channel, call, quick, custom)
+                if ai_review:
+                    contexts = {}
+                    # Busy from the start, so nothing slips in between reading Momentum and asking the AI.
+                    self.ai_busy = True
+                    try:
+                        result = self.preview(owner, ids, template, channel, call, False, custom, contexts)
+                        # The AI's proposals are not an approval: Alex reviews them, then approves (ai_approve).
+                        if self.previews.get(owner) is result:
+                            self.previews.pop(owner, None)
+                        job["result"] = self.review_with_ai(owner, result, contexts)
+                    finally:
+                        self.ai_busy = False
+                else:
+                    job["result"] = self.preview(owner, ids, template, channel, call, quick, custom)
             except Exception as exc:
                 job["error"] = short_error(exc)
             finally:
@@ -319,6 +364,248 @@ class Application:
 
         threading.Thread(target=work, daemon=True).start()
         return {"job": job["id"]}
+
+    # --- AI review ----------------------------------------------------------------------------
+    def review_with_ai(self, owner, result, contexts):
+        """Asks the AI about every lead the tool's own checks let through. Leads the tool skipped never reach the AI.
+        Returns the review the dashboard shows; nothing in it is sent until Alex approves it (ai_approve)."""
+        from . import ai
+        from zoneinfo import ZoneInfo
+        provider = self.ai_provider()
+        ready = [m for m in result["messages"] if not m["exclusion"] and not m.get("deferred")]
+        state = {"stopped": None, "done": 0, "slow": 0}
+        lock = threading.Lock()
+        self.job = f"AI review: 0 of {len(ready)} leads"
+        template_name = result.get("template_name") if result["template"] != "custom" else (result.get("extra", {}).get("custom") or {}).get("name") or result.get("template_name")
+        report_rows = (self.reports.get(owner) or {}).get("rows", {})
+        fatal = re.compile(r"refused the API key|no model named|limit for this key|could not be reached|no credit left|privacy settings|"
+                           r"model is chosen|could not be recognized|Add an API key|not answering right now|the review was stopped|"
+                           r"is busy right now")
+
+        def pause(seconds):  # the AI client's waits between tries end at once when Stop is pressed
+            if self.stop.wait(seconds):
+                raise ai.AIUnavailable("the review was stopped")
+
+        if hasattr(provider, "sleep"):
+            provider.sleep = pause
+
+        def ask(message):
+            with lock:
+                if self.stop.is_set() and not state["stopped"]:
+                    state["stopped"] = "the review was stopped"
+                stopped = state["stopped"]
+            context = contexts.get(message["id"])
+            if stopped:
+                message["ai"] = {**ai._flagged(f"Not reviewed by the AI: {stopped}", message, result["channel"]), "unreviewed": True}
+                return
+            if not context:
+                message["ai"] = ai._flagged("No CRM history could be read for this lead", message, result["channel"])
+                return
+            now = datetime.now(ZoneInfo(self.config["timezone"]))
+            context = {**context, "report_row": context.get("report_row") or report_rows.get(message["id"]), "template_name": template_name}
+            verdict, payload = ai.review(provider, message, context, result["channel"], self.config["account_name"], context["parse_when"], now)
+            message["ai"] = verdict
+            # What the AI was shown (already stripped of anything personal), so the reason can be checked against it.
+            message["ai_seen"] = {"fields": payload["crm_fields"], "facts": payload["facts"], "history": payload["history_newest_first"]}
+            if verdict.get("unavailable"):
+                verdict["unreviewed"] = True
+                with lock:  # the leads not asked yet are not sent to a platform that cannot answer
+                    state["slow"] += "did not answer within" in verdict["reason"]
+                    if fatal.search(verdict["reason"]) or state["slow"] >= 2:
+                        state["stopped"] = state["stopped"] or verdict["reason"].replace("AI not available: ", "")
+
+        def one(message):
+            try:
+                ask(message)
+            except Exception as exc:  # one lead the tool could not prepare must not lose the whole review
+                message["ai"] = ai._flagged("The AI review failed for this lead: " + short_error(exc), message, result["channel"])
+            with lock:
+                state["done"] += 1
+                self.job = f"AI review: {state['done']} of {len(ready)} leads"
+
+        # The first lead that can be asked goes on its own, so a refused key, a limit or a missing model is found with one
+        # request; then a few leads at a time (a free model takes about 20 seconds a lead). Each answer stays with its lead.
+        first = next((i for i, m in enumerate(ready) if contexts.get(m["id"])), len(ready))
+        for message in ready[:first + 1]:
+            one(message)
+        with ThreadPoolExecutor(max_workers=AI_PARALLEL) as pool:
+            list(pool.map(one, ready[first + 1:]))
+        if not self.busy:
+            self.job = "Ready"
+        review = {"id": secrets.token_urlsafe(24), "expires": time.time() + AI_REVIEW_TTL, "template": result["template"],
+                  "template_name": result.get("template_name"), "channel": result["channel"], "extra": result.get("extra", {}),
+                  "messages": result["messages"]}
+        self.ai_reviews[owner] = review
+        # Leads the AI never answered for (a limit, Stop, a platform problem) are counted apart from its own "flag" decisions.
+        counts = Counter("not_reviewed" if m["ai"].get("unreviewed") else m["ai"]["decision"] for m in result["messages"] if m.get("ai"))
+        return {**review, "review": True, "counts": dict(counts), "total": len(result["messages"]),
+                "ready": sum(not m["exclusion"] for m in result["messages"]), "stopped": state["stopped"]}
+
+    def ai_provider(self):
+        from . import ai
+        return self.ai_factory(self.ai_settings) if self.ai_factory else ai.provider(self.ai_settings)
+
+    def ai_approve(self, owner, data):
+        """Turns the reviewed list, as Alex edited it, into the approval the Send flow uses (Dry run or live).
+        Every included lead is checked again right before its own send, with the approved message."""
+        from . import ai
+        review = self.ai_reviews.get(owner)
+        if not review or review["id"] != data.get("review_id") or review["expires"] < time.time():
+            raise ValueError("This AI review is no longer available; review again")
+        items = data.get("items")
+        if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
+            raise ValueError("Invalid review")
+        chosen = {str(i.get("id")): i for i in items}
+        channel, messages, by_lead = review["channel"], [], {}
+        for m in review["messages"]:
+            base = {"id": m["id"], "name": m["name"], "email": m.get("email", ""), "channel": channel, "to": m.get("to")}
+            verdict = m.get("ai") or {}
+            if m["exclusion"]:
+                messages.append({**base, "exclusion": m["exclusion"]})
+                continue
+            item = chosen.get(m["id"]) or {}
+            if item.get("include") is not True:
+                messages.append({**base, "exclusion": f"Left out in the AI review ({verdict.get('label', 'not reviewed')}): {verdict.get('reason', '')}".strip(": ")[:500],
+                                 "ai_decision": verdict.get("decision"), "ai_reason": verdict.get("reason")})
+                continue
+            if verdict.get("decision") == "flag" and item.get("confirmed") is not True:
+                raise ValueError(f"{m['name']} is flagged for your review: confirm it before including it")
+            subject = " ".join(str(item.get("subject") or "").split())[:300] if channel == "email" else ""
+            body = str(item.get("body") or "").replace("\r\n", "\n").strip()
+            if not body:
+                raise ValueError(f"The message for {m['name']} is empty")
+            if channel == "email" and not subject:
+                raise ValueError(f"The email for {m['name']} has no subject")
+            if channel == "text" and len(body) > 1350:
+                raise ValueError(f"The text for {m['name']} is longer than 1350 characters")
+            if len(body) > 20000:
+                raise ValueError(f"The message for {m['name']} is longer than 20,000 characters")
+            try:
+                placeholders(subject + " " + body)
+            except ValueError as exc:
+                raise ValueError(f"{m['name']}: {exc}") from exc
+            try:  # a {placeholder} typed into a card is filled in for this lead now: what is approved is what goes out
+                subject, body = personalize(subject, m, self.config["account_name"]), personalize(body, m, self.config["account_name"])
+            except LeadExcluded as exc:
+                raise ValueError(f"{m['name']}: {exc.reason}") from exc
+            if ai.REMOVED_MARKER.search(subject + " " + body):
+                raise ValueError(f"The message for {m['name']} still has a [removed detail] marker: write it in or take it out")
+            unchanged = body == (m.get("body") or "").replace("\r\n", "\n").strip() and (channel != "email" or subject == " ".join((m.get("subject") or "").split()))
+            if not unchanged and ai.PLACEHOLDER_LIKE.search(subject + " " + body):  # "[Customer Name]", "<first_name>": sent as typed
+                raise ValueError(f"The message for {m['name']} still has a placeholder such as [Customer Name]: write it in or take it out")
+            # Edited by Alex: different from what the AI proposed (a rewrite the AI wrote is not an edit of his).
+            proposed_body, proposed_subject = (verdict.get("body") or "").replace("\r\n", "\n").strip(), " ".join((verdict.get("subject") or "").split())
+            if proposed_body:
+                edited = body != proposed_body or (channel == "email" and subject != proposed_subject)
+            else:  # skipped, not reviewed, or flagged without a draft: Alex's message against his own template
+                edited = not unchanged
+            if not (unchanged and review["template"] != "custom"):
+                by_lead[m["id"]] = {"subject": subject, "body": body}  # this lead's own message
+            messages.append({**base, "exclusion": None, "deferred": True, "subject": subject, "body": body,
+                             "ai_decision": verdict.get("decision"), "ai_reason": verdict.get("reason"), "edited": edited})
+        ready = sum(not m["exclusion"] for m in messages)
+        if not ready:
+            raise ValueError("No lead is included: switch Include on for the messages to send")
+        preview = {"id": secrets.token_urlsafe(32), "expires": time.time() + max(self.config["preview_ttl_seconds"], AI_REVIEW_TTL),
+                   "template": review["template"], "template_name": review.get("template_name"), "channel": channel,
+                   "extra": {**review.get("extra", {}), "custom_by_lead": by_lead}, "messages": messages}
+        self.previews[owner] = preview
+        return {"id": preview["id"], "expires": preview["expires"], "ready": ready, "total": len(messages), "deferred": 0,
+                "channel": channel, "messages": [{k: v for k, v in x.items() if k != "deferred"} for x in messages]}
+
+    def ai_settings_view(self):
+        from . import ai
+        return ai.public(self.ai_settings)
+
+    def ai_save(self, data):
+        """Platform, key, model and (for another platform) its API address. A new key or platform clears the model unless
+        one is given, so the test picks one that this key may use. With "test": the new settings are tested first and kept
+        only if the platform accepts them (a mistyped new key never replaces a working one)."""
+        from . import ai
+        with self.guard:
+            settings = self._ai_candidate(data)
+        if data.get("test") is True:
+            wanted = settings.get("model") or ""
+            platform, model, models = ai.test_key(settings, self.ai_factory)
+            settings = {**settings, "model": model, "tested_at": time.time()}
+            if settings.get("provider", "auto") == "auto" and platform != ai.platform_of(settings):
+                settings["provider"] = platform  # an ambiguous key: keep the platform that accepted it
+            with self.guard:
+                ai.save_settings(self.config["data_dir"], settings)
+                self.ai_settings = settings
+            note = f"The model {wanted} did not answer with this key, so {model} is used instead" if wanted and wanted != model else ""
+            return {**self.ai_settings_view(), "models": models[:40], "note": note}
+        with self.guard:
+            ai.save_settings(self.config["data_dir"], settings)
+            self.ai_settings = settings
+        return self.ai_settings_view()
+
+    def _ai_candidate(self, data):
+        """The AI settings with this change, checked (nothing is saved here)."""
+        from . import ai
+        settings = dict(self.ai_settings)
+        before = ai.platform_of(settings)
+        new_key = isinstance(data.get("api_key"), str) and bool(data["api_key"].strip())
+        if isinstance(data.get("provider"), str):
+            chosen = data["provider"].strip() or "auto"
+            if chosen != "auto" and chosen not in ai.PROVIDERS:
+                raise ValueError("Unknown AI platform")
+            settings["provider"] = chosen
+        if isinstance(data.get("api_key"), str) and data["api_key"].strip():
+            key = data["api_key"].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_\-.]{16,400}", key):
+                raise ValueError("That does not look like an API key")
+            settings["api_key"] = key
+            if not isinstance(data.get("model"), str):
+                settings["model"] = ""
+        if data.get("clear_key") is True:
+            settings["api_key"] = ""
+        platform = ai.platform_of(settings)
+        if isinstance(data.get("base_url"), str):
+            address = data["base_url"].strip().rstrip("/")
+            if address and not re.fullmatch(r"https://[^\s/?#@]+(/[^\s?#@]*)?|http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/[^\s?#@]*)?", address):
+                raise ValueError("The API address must start with https:// (or http://localhost for a model on this computer), without a name or password in it")
+            settings["base_url"] = address
+        if platform != "custom":
+            settings["base_url"] = ""  # a platform's own address: the key is never sent anywhere else
+        elif not settings.get("base_url"):
+            raise ValueError("Type the platform's API address (it usually ends in /v1)")
+        # Another platform, or another address for "Other platform", with the old key: the key is pasted again unless it is
+        # recognizably this platform's own, so a key is never sent somewhere it was not meant for.
+        known = ai.detect(settings.get("api_key"))
+        moved = platform != before or (platform == "custom" and settings.get("base_url") != self.ai_settings.get("base_url"))
+        if moved and not new_key and settings.get("api_key") and platform not in known:
+            label = ai.PROVIDERS.get(platform, {}).get("label", "this platform") if platform != "custom" else "this platform"
+            label = "this address" if platform == "custom" else label
+            raise ValueError(f"Paste the API key for {label} as well: the saved key is not sent to a new platform or address")
+        if platform != before and not isinstance(data.get("model"), str):
+            settings["model"] = ""
+        if isinstance(data.get("model"), str):
+            model = data["model"].strip()
+            if model and not re.fullmatch(r"[A-Za-z0-9_\-.:/@]{2,120}", model):
+                raise ValueError("Invalid model name")
+            settings["model"] = model
+        if settings != self.ai_settings:
+            settings["tested_at"] = None
+        return settings
+
+    def ai_test(self):
+        """Checks the key with its platform, finds the models it may use and keeps one that really answers
+        (the chosen one if it does)."""
+        from . import ai
+        tested = dict(self.ai_settings)
+        platform, model, models = ai.test_key(tested, self.ai_factory)
+        with self.guard:
+            if any(self.ai_settings.get(k) != tested.get(k) for k in ("api_key", "provider", "base_url", "model")):
+                raise ValueError("The AI settings changed during the test; click Save & test key again")
+            settings = dict(self.ai_settings)
+            settings["model"] = model
+            if settings.get("provider", "auto") == "auto" and platform != ai.platform_of(settings):
+                settings["provider"] = platform  # an ambiguous key: keep the platform that accepted it
+            settings["tested_at"] = time.time()
+            ai.save_settings(self.config["data_dir"], settings)
+            self.ai_settings = settings
+        return {**self.ai_settings_view(), "models": models[:40]}
 
     def preview_result(self, owner, job_id):
         job = self.preview_jobs.get(owner)
@@ -341,6 +628,8 @@ class Application:
         self._enter_operation()
         handed_off = False
         try:
+            if self.ai_busy:
+                raise ValueError("Another CRM operation is running: the AI review is still working")
             status = self.bridge.status()
             if not data.get("dry_run") and self.config.get("connection") in ("bridge", "both") and status["outdated"]:
                 # An old extension next to a new tool is how a client ended up with the old, slow call log that stopped batches.
@@ -399,6 +688,8 @@ class Application:
         self._enter_operation()
         handed_off = False
         try:
+            if self.ai_busy:  # the AI step shares Stop and the busy state: Autopilot works this lead at its next round
+                raise ValueError("Another CRM operation is running: the AI review is still working")
             status = self.bridge.status()
             if not dry and self.config.get("connection") in ("bridge", "both") and status["outdated"]:
                 raise ValueError(f"The always-on browser runs an old Momentum Bridge ({status['version'] or 'unknown'}); this build needs {status['expected_version']}")
@@ -494,7 +785,16 @@ class Application:
                                 reason = "The message came out empty for this person"
                             if not reason and config["channel"] == "email" and not (current.get("subject") or "").strip():
                                 reason = "The email came out without a subject for this person"
-                            self.ledger.describe(batch, original["id"], current)
+                            if not reason and original.get("ai_decision") and original.get("body") is not None:
+                                # An AI review approved this exact message for this lead: anything else (a connection that
+                                # cannot send a lead's own message, a template changed in Momentum since) is not sent.
+                                same = " ".join((current.get("body") or "").split()) == " ".join((original.get("body") or "").split())
+                                if config["channel"] == "email":
+                                    same = same and " ".join((current.get("subject") or "").split()) == " ".join((original.get("subject") or "").split())
+                                if not same:
+                                    reason = "The message is not the one approved in the AI review (the template may have changed); review this lead again"
+                            # (an AI review's decision and reason stay with the lead's result)
+                            self.ledger.describe(batch, original["id"], {**current, **{k: original[k] for k in ("ai_decision", "ai_reason", "edited") if k in original}})
                         elif not reason and fingerprint(current) != fingerprint(original):
                             reason = "Recipient or content changed after preview"
                         if self.stop.is_set():
@@ -713,12 +1013,13 @@ class Application:
     def snapshot(self):
         batches = [b for b in self.ledger.batches() if not str(b.get("template") or "").startswith("autopilot:")][:300]
         batch = self.active_batch or (batches[0]["id"] if batches else None)
-        return {"version": VERSION, "busy": self.busy or self.operation.locked(), "login_pending": self.login_pending, "paused": self.pause.is_set(), "job": self.job, "error": self.error,
+        return {"version": VERSION, "busy": self.busy or self.operation.locked() or self.ai_busy, "login_pending": self.login_pending, "paused": self.pause.is_set(), "job": self.job, "error": self.error,
                 "mode": self.config["mode"], "results": self.ledger.results(batch, SHOWN_ROWS), "result_counts": self.ledger.counts(batch), "batches": batches,
                 "ledger": self.ledger.rows(SHOWN_ROWS), "quota": self.ledger.quota(self.config), "batch": batch,
                 "test_verified": bool(self.ledger.get_meta(self.verification_key)),
                 "tests_done": {c: bool(self.ledger.get_meta(self.verification(c))) for c in ("email", "text", "call")},
                 "pacing": {"delay_seconds": self.config["delay_seconds"], "hourly_limit": self.config["hourly_limit"], "daily_limit": self.config["daily_limit"]},
-                "connection": self.config.get("connection", "playwright"),
+                "connection": self.config.get("connection", "playwright"), "ai": self.ai_settings_view(),
                 "active_connection": "bridge" if self.config.get("connection") in ("bridge", "both") and self.bridge.connected() else "automation",
+                "session": self.autopilot.session_forecast() if getattr(self, "autopilot", None) else None,
                 "bridge": {**self.bridge.status(), "extension_path": str(files("momentum").joinpath("extension"))}}

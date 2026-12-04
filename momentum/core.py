@@ -31,6 +31,173 @@ def send_key(message):
     return f"{message['id']}:{channel}", f"{channel}:{message.get('to') or message['id']}"
 
 
+# A note in Contact History, or the customer's own message, saying not to contact them, and for which kind of contact:
+# "Don't contact. Not interested." (everything), "Do not call her cell, text only" (calls), "Don't call or text, email only"
+# (calls and texts), "no me llamen" (calls), a customer's "STOP" or "Alto" (everything). Not "do not call before 10" or
+# "don't call her at work" (when or where to call), "never called back" (what happened), "opted out of the warranty".
+EVERY = frozenset(("email", "text", "call", "task"))
+KIND = {"contact": EVERY, "reach out": EVERY, "solicit": EVERY, "bother": EVERY, "follow up": EVERY, "follow-up": EVERY,
+        "message": frozenset(("email", "text")), "call": frozenset(("call", "task")), "phone": frozenset(("call", "task")),
+        "text": frozenset(("text",)), "sms": frozenset(("text",)), "email": frozenset(("email",)), "mail": frozenset(("email",))}
+CHANNEL = r"(?:contact|reach out|solicit|bother|follow[- ]?up|message|call|phone|text|sms|e-?mail)"
+CHANNEL_LIST = CHANNEL + r"(?:\s*(?:,|/|or|and|&|nor)\s*" + CHANNEL + r")*"
+# When or where, not whether: "do not call her at work", "don't call tomorrow", "not to call yet". (Which number: see ROUTING.)
+NOT_A_NO = (r"(?!(?:\s+(?:her|him|them|me|the customer|customer|cust))?\s+(?:before|after|until|till|at work|at home|"
+            r"on (?:the )?(?:weekends?|weekdays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?)|"
+            r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|between|during|in the (?:morning|evening|afternoon)|past|"
+            r"later than|earlier than|for now|right now|now|today|tonight|tomorrow|this (?:week|weekend|morning|afternoon|evening)|yet|"
+            r"so (?:often|much|early|late)|too (?:often|much|early|late)|more than)\b)")
+DNC_PHRASES = (
+    re.compile(r"\b(?:do\s*not|don'?t|don’t|dont|no longer|not to|please don'?t|pls don'?t)\s+(?:ever\s+)?(?:be\s+)?(" + CHANNEL_LIST + r")\b" + NOT_A_NO, re.I),
+    re.compile(r"\bnever\s+(?:ever\s+)?(" + CHANNEL_LIST + r")\s+(?:again|me|her|him|them|this)\b", re.I),  # not "never called back"
+    re.compile(r"\b(?:stop|quit|cease)\s+(?:all\s+)?(contact|bother|call|phon|text|messag|e-?mail|follow[- ]?up)(?:ing|s)?\b", re.I),
+    re.compile(r"\bremoved?\s+(?:\w+\s+)?from\s+(?:the\s+|our\s+|your\s+|all\s+)?(?:(mail|call|text)(?:ing)?\s+)?(?:list|contacts|database)\b", re.I),
+    re.compile(r"\btaken?\s+(?:\w+\s+)?off\s+(?:of\s+)?(?:the\s+|our\s+|your\s+|all\s+)?(?:(mail|call|text)(?:ing)?\s+)?(?:list|contacts|database)\b", re.I),
+    re.compile(r"\bopt(?:ed|s)?[- ]?out\b(?:\s+(?:of|from)\s+(?:all\s+|our\s+|the\s+)?(text|sms|e-?mail|call|contact|communication|"
+               r"marketing|message)s?\b)?(?!\s+(?:of|from)\b)", re.I),
+    re.compile(r"\bunsubscribe(?:d)?\s+(?:from\s+)?(?:all\s+)?(text|sms|e-?mail|call|contact|message)s?\b", re.I),
+    re.compile(r"\bno\s+(?:more|further)\s+(contact|call|text|e-?mail|message|follow[- ]?up)s?\b", re.I),
+    re.compile(r"\bno\s+(contact|calls|texts|e-?mails|messages|solicit\w*)\b(?:\s+(?:per|by request|requested|please|at all|ever))", re.I),
+    re.compile(r"^\W*no\s+(calls|texts|e-?mails|contact)\W*$|\b(?:requested|wants|asked for)\s+no\s+(?:further\s+)?(contact|calls|texts|e-?mails)\b", re.I),
+    re.compile(r"\bdo\s*not\s+(follow[- ]?up)\b", re.I),
+    # Spanish: "no me llamen", "favor de no llamar", "ya no me contacten", "pidió que no lo contactemos", "no me manden mensajes".
+    re.compile(r"\b(?:no|nunca)\s+(?:me|nos|le|lo|la|les)\s+(?:vuelvan?\s+a\s+)?(llam|contact|escrib|mand|textee?|marqu|busqu)\w*", re.I),
+    re.compile(r"\b(?:favor|por favor)\s+de\s+no\s+(llam|contact|escrib|mand|marc|textear)\w*", re.I),
+    re.compile(r"\bque\s+no\s+(?:lo|la|le|los|las|me)?\s*(llam|contact|escrib|mand|busqu)\w*", re.I),
+)
+SPANISH_KIND = {"llam": "call", "marqu": "call", "marc": "call", "contact": "contact", "busqu": "contact", "escrib": "message",
+                "mand": "message", "textee": "text", "texte": "text", "textear": "text"}
+DNC_WORD = re.compile(r"\b(?:DNC|DND|do not solicit)\b", re.I)
+DNC_CLEARED = re.compile(r"\b(?:ok|okay|clear(?:ed)?|checked|scrubbed)\b[^.;]{0,20}\bDN[CD]\b|\bDN[CD]\b[^.;]{0,25}\b(?:checked|ok|okay|"
+                         r"clear(?:ed)?|scrubbed)\b|\bnot\s+on\s+(?:the\s+)?DN[CD]\b", re.I)
+# A customer's message that is an opt-out on its own, in English or Spanish ("STOP", "Stop please", "Alto", "Baja", "Para").
+STOP_WORD = re.compile(r"^\W*(?:stop(?: all| it| please| texting| now)?(?: please)?|unsubscribe|cancel|end|quit|opt ?out|remove me|"
+                       r"para|alto|baja|cancelar|detener|basta)\W*$", re.I)
+INBOUND_NO = re.compile(r"\bleave me alone\b|\btake me off\b|\bremove me\b|\b(?:lose|delete) my (?:number|info|information|contact)\b|"
+                        r"\bstop bothering me\b|\bdejen? de\s+molestar", re.I)
+# "Wrong number": not this customer's phone, so no calls or texts to it (an email still reaches the customer).
+WRONG_NUMBER = re.compile(r"\bwrong (?:number|person)\b|\bn[uú]mero equivocado\b|\bnot (?:my|the right) number\b", re.I)
+# Which number or address, not whether: "Do not text the wife's number, use cell (310)…", "Don't email the old address, new one
+# is …", "Do not call cell, call home". Such a note points elsewhere; it rules nothing out.
+ROUTING = re.compile(r"\b(?:use|new (?:one|number|cell|email|address) is|instead|switch to)\b|\bcall\s+(?:her\s+|him\s+|them\s+)?(?:on\s+)?"
+                     r"(?:the\s+)?(?:home|work|cell|other|office|\(?\d{3})|\btext\s+(?:her\s+|him\s+)?(?:at|the\s+)?(?:cell|home|work|\(?\d{3})|"
+                     r"\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\S+@\S+\.\w+", re.I)
+DETAIL = re.compile(r"^(?:\s+(?:her|his|him|the|their|my|wife'?s|husband'?s|old|other|work|home|cell))*\s+(?:number|cell|phone|line|"
+                    r"address|email|e-mail|home|work)\b", re.I)
+AUTO_REPLY = re.compile(r"\b(?:automatic reply|auto[- ]?reply|autoreply|out of (?:the )?office|undeliverable|delivery (?:status|failure)|"
+                        r"mail delivery|respuesta autom[aá]tica|fuera de la oficina)\b", re.I)
+# The dealership's own boilerplate ("Reply STOP to opt out", "To unsubscribe click here"): never the customer's wish.
+BOILERPLATE = re.compile(r"\b(?:reply|text|send)\s+stop\b|\bto\s+(?:opt[- ]?out|unsubscribe)\b|\bclick here\b|\bunsubscribe\s+(?:here|link|at)\b", re.I)
+# The customer asking to be reached a certain way: "just text me", "call me", "email me instead", "mándame un mensaje".
+ASKED_FOR = re.compile(r"(?<!n't )(?<!not )(?<!no )\b(?:just\s+|please\s+|pls\s+|you can\s+|can you\s+)?(text|call|e-?mail|message)\s+me\b|"
+                       r"\b(?:m[aá]nd[ae]me|env[ií]ame)\s+(?:un\s+)?(mensaje|texto|correo)", re.I)
+# Staff lifting it: "OK to call again", "cleared to contact", "customer wants to be contacted", "resume texting".
+LIFTED = re.compile(r"\b(?:ok(?:ay)?|cleared|fine|good|allowed|approved)\s+to\s+(?:be\s+)?(" + CHANNEL_LIST + r")\w*|"
+                    r"\b(?:wants|asked|asks)\s+(?:us\s+)?to\s+(?:be\s+)?(" + CHANNEL_LIST + r")\w*\b(?!\s+(?:before|after|at))|"
+                    r"\bresume\s+(contact|call|text|e-?mail)\w*", re.I)
+
+
+def _kinds(span):
+    """The kinds of contact named in "call or text", "call/text/email", "contact"."""
+    found = set()
+    for word in re.findall(r"contact|reach out|solicit|bother|follow[- ]?up|message|call|phon\w*|text|sms|e-?mail|mail", span or "contact", re.I):
+        word = word.lower().replace("e-mail", "email")
+        word = "phone" if word.startswith("phon") else word
+        found |= KIND.get(word, EVERY)
+    return found or set(EVERY)
+
+
+def _blocked_channels(words, inbound):
+    """Which kinds of contact a note or a customer's message rules out (empty: none)."""
+    if BOILERPLATE.search(words):
+        return frozenset()
+    if inbound and (STOP_WORD.match(words) or INBOUND_NO.search(words)):
+        return EVERY
+    blocked = set()
+    if inbound and WRONG_NUMBER.search(words):
+        blocked |= {"call", "task", "text"}
+    for pattern in DNC_PHRASES:
+        for match in pattern.finditer(words):
+            # Directions elsewhere in the note (not the "no" itself): "… use cell (310)…", "… call home".
+            routing = ROUTING.search(words[:match.start()] + " " + words[match.end():])
+            if routing and DETAIL.match(words[match.end():match.end() + 40]):
+                continue  # "don't text the wife's number, use cell …": which number, not whether
+            span = next((g for g in match.groups() if g), "contact") if match.groups() else "contact"
+            # "Don't call or text, email only": the channel the customer wants is not part of the no.
+            after = words[match.end():match.end() + 12].lower()
+            if re.match(r"\s*(?:only|instead|is (?:fine|ok|okay|good))\b", after):
+                span = re.sub(r"(?:\s*(?:,|/|or|and|&|nor)\s*)\w[\w-]*\s*$", "", span) or span
+            stem = span.lower()
+            if stem in SPANISH_KIND or any(stem.startswith(k) for k in SPANISH_KIND):
+                key = next(k for k in sorted(SPANISH_KIND, key=len, reverse=True) if stem.startswith(k))
+                kind = SPANISH_KIND[key]
+                if key == "mand":  # "no me manden mensajes / textos": texts; "correos": emails
+                    kind = "email" if re.search(r"correo", words, re.I) else "text"
+                blocked |= KIND.get(kind, EVERY)
+            else:
+                blocked |= _kinds(span if not stem.startswith(("messag", "phon", "communication", "marketing")) else
+                                  {"messag": "message", "phon": "phone"}.get(stem[:6], "contact"))
+    if DNC_WORD.search(words) and not DNC_CLEARED.search(words):
+        blocked |= EVERY
+    return frozenset(blocked)
+
+
+def _lifted_channels(words):
+    """What a staff note allows again ("OK to call again": calls)."""
+    lifted = set()
+    for match in LIFTED.finditer(words):
+        span = next((g for g in match.groups() if g), "contact")
+        lifted |= _kinds(span)
+    return frozenset(lifted)
+
+
+def do_not_contact(history, parse_when):
+    """What notes and customer messages in Contact History rule out now, as {action: "<date> <words>"} for the actions
+    they block (email, text, call, task). A note stops counting when the customer has written in since (a real message, not
+    an opt-out or an automatic reply), or when a later staff note allows that contact again. The dealership's own texts and
+    emails never count; its call rows do (they carry the salesperson's notes). None when nothing is ruled out."""
+    events = []
+    for row in history or []:
+        if not isinstance(row, dict):
+            continue
+        method, text = str(row.get("method") or ""), str(row.get("text") or "")
+        try:
+            when = parse_when(row.get("when")) if row.get("when") else None
+        except Exception:
+            when = None
+        inbound = bool(re.search(r"inbound", method, re.I))
+        if re.search(r"outbound", method, re.I) and not re.search(r"call", method, re.I):
+            continue  # what the dealership sent: its own words, never the customer's wish
+        words = text
+        for part in (row.get("when"), method, row.get("by")):
+            if part:
+                words = words.replace(str(part), " ")
+        words = " ".join(words.split())
+        blocked = _blocked_channels(words, inbound)
+        # The customer asking for a way to reach them ("please don't call, just text me"): that way is open again.
+        asked = {c for m in ASKED_FOR.finditer(words)
+                 for c in _kinds(m.group(1) or {"mensaje": "text", "texto": "text", "correo": "email"}[m.group(2).lower()])} if inbound else set()
+        if asked and when:
+            events.append((when, "asked", frozenset(asked), ""))
+        if blocked:
+            events.append((when, "block", blocked - asked, f"{row.get('when') or ''} {words}".strip()[:160]))
+        elif inbound and not AUTO_REPLY.search(words) and len(words) >= 2:
+            events.append((when, "reply", EVERY, ""))
+        elif not inbound and _lifted_channels(words):
+            events.append((when, "lift", _lifted_channels(words), ""))
+    out = {}
+    # Oldest first; an event without a readable date is taken as the oldest, and only a dated reply or lift lifts a dated note.
+    for when, kind, channels, note in sorted(events, key=lambda e: e[0].timestamp() if e[0] else float("-inf")):
+        if kind == "block":
+            for channel in channels:
+                out[channel] = (note, when)
+        else:
+            for channel in channels:
+                if channel in out and when and out[channel][1] and when > out[channel][1]:
+                    del out[channel]
+    return {channel: note for channel, (note, _) in out.items()} or None
+
+
 def required_owner(config):
     """Who a lead must be assigned to: the account itself, or None when everyone in the report may be worked."""
     return None if config.get("lead_scope") == "all" else config["account_name"]
@@ -40,6 +207,12 @@ def eligible(lead, account):
     if account is not None and lead.get("assigned_to") != account:
         return "Lead is not assigned to the current user"
     channel = lead.get("channel", "email")
+    rule_out = lead.get("do_not_contact")
+    # A note for this kind of contact (or for all contact). Momentum's own opt-out flags are checked below too.
+    note = rule_out.get(channel) if isinstance(rule_out, dict) else rule_out
+    if note:
+        what = {"email": "emailed", "text": "texted", "call": "called", "task": "called"}.get(channel, "contacted")
+        return f"Contact History says this customer is not to be {what}: {note}"
     if channel == "task":
         # A call task plans a call for the salesperson; it contacts nobody, but a do-not-call customer gets none.
         if lead.get("history_read") is False:

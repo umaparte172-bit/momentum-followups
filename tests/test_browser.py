@@ -117,24 +117,24 @@ def test_ui_select_preview_dryrun_export_and_two_tabs(tmp_path):
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.goto(url)
             page.get_by_role("button", name="Sync report", exact=True).click()
-            expect(page.locator(".lead")).to_have_count(120)
+            expect(page.locator(".lead")).to_have_count(125)  # 120 demo leads and the 5 AI review demo customers
             page.locator("#all").check()
             page.locator("#template").select_option("check-in")
             page.locator("#quick").uncheck()  # preview every one of them
             page.locator("#preview").click()
-            expect(page.locator("#messages article")).to_have_count(120)
+            expect(page.locator("#messages article")).to_have_count(125)
             expect(page.locator("#messages")).to_contain_text("A quick check-in")
             second = browser.new_page()
             second.goto(url)
             second.get_by_role("button", name="Sync report", exact=True).click()
-            expect(second.locator(".lead")).to_have_count(120)
+            expect(second.locator(".lead")).to_have_count(125)
             page.locator("#run").click()
             expect(page.locator("#results")).to_contain_text("dry-run", timeout=15000)
-            expect(page.locator("#results tr")).to_have_count(121)
+            expect(page.locator("#results tr")).to_have_count(126)
             app.worker.join(30)
             rows = app.snapshot()["results"]
-            assert len(rows) == 120
-            assert sum(r["status"] == "dry-run" for r in rows) == 108
+            assert len(rows) == 125
+            assert sum(r["status"] == "dry-run" for r in rows) == 113
             assert sum(r["status"] == "skipped" for r in rows) == 12
             assert app.ledger.rows() == []
             page.locator(".nav a[href='#activity']").click()  # results and the export are in Activity

@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import smtplib
 import threading
@@ -150,6 +151,7 @@ class Autopilot:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS seen (lead_id TEXT PRIMARY KEY, name TEXT, first_seen REAL, state TEXT, updated REAL, detail TEXT);
             CREATE TABLE IF NOT EXISTS autopilot_log (at REAL, lead_id TEXT, name TEXT, step TEXT, status TEXT, detail TEXT);
+            CREATE INDEX IF NOT EXISTS autopilot_log_step ON autopilot_log (step, status, at);
             """)
         # A lead being worked when the tool stopped goes back to the queue; the ledger keeps any action from repeating.
         self._db("UPDATE seen SET state='new' WHERE state='working'")
@@ -271,6 +273,14 @@ class Autopilot:
             except Exception as exc:  # never let the loop die
                 self.state, self.detail = "error", str(exc)[:300]
                 wait = 60
+            # Awake for the 15-minute warning, whatever the check interval (it can be up to 2 hours).
+            try:
+                forecast = self.session_forecast()
+                warn_at = (forecast["ends_at"] or 0) - self.SESSION_WARNING
+                if forecast["ends_at"] and warn_at > time.time() and self.app.ledger.get_meta("autopilot:end_warned") != str(forecast["since"]):
+                    wait = min(wait, max(30, warn_at - time.time() + 5))
+            except Exception:
+                pass
             self.next_sync = time.time() + wait if self.settings["enabled"] and not self.paused else None
             self.wake.wait(wait)
             self.wake.clear()
@@ -291,7 +301,7 @@ class Autopilot:
             leads = self.read_report()
         except Exception as exc:
             if self._signed_out(exc):
-                self.signed_out()
+                self.signed_out(str(exc))
                 return 60
             self.failures += 1
             self.state, self.detail = "error", "Could not read the report: " + str(exc)[:240]
@@ -327,6 +337,67 @@ class Autopilot:
                 self.log("", "", "session", "kept", "Answered Momentum's session box: " + text)
         except Exception:
             pass  # an older extension, or Momentum not reachable: the report read says which
+        self.warn_session_end()
+
+    SESSION_WARNING = 15 * 60  # seconds before the expected sign-out: the alert, and the dashboard's warning
+    SESSION_LIMIT_MIN = 2.0  # hours: a shorter session ended for another reason (a sign-in elsewhere), not Momentum's limit
+
+    def session_limit(self):
+        """How long Momentum lets a session last, learned from the sessions that ended while kept active: the shortest of
+        the last ten that lasted 2 hours or more (seen live: 4.0 and 3.6 hours), so the warning comes early rather than
+        after the sign-out. None until one has been seen."""
+        lengths = []
+        for (detail,) in self._db("SELECT detail FROM autopilot_log WHERE step='session' AND status='ended' ORDER BY at DESC LIMIT 10"):
+            found = re.search(r"after ([\d.]+) hours", detail or "")
+            if found:
+                lengths.append(float(found.group(1)))
+        kept = self.app.ledger.get_meta("autopilot:last_session_hours")
+        if kept:
+            try:
+                lengths.append(float(kept))
+            except ValueError:
+                pass
+        long = [h for h in lengths if h >= self.SESSION_LIMIT_MIN]
+        return min(long) if long else None
+
+    def session_forecast(self):
+        """When the current Momentum session is expected to end, for the dashboard and the alert."""
+        since = self.session_since or float(self.app.ledger.get_meta("autopilot:session_since") or 0) or None
+        limit = self.session_limit()
+        # Hidden only after a sign-out that lasts (like the alert): not for the moment after a restart, before Momentum Bridge
+        # is back, or one slow page.
+        out = self.state == "signed_out" and self.signed_out_since and time.time() - self.signed_out_since >= self.SIGN_IN_GRACE
+        unknown = bool(since) and self.app.ledger.get_meta("autopilot:session_start_unknown") == str(since)
+        if not since or not limit or out or unknown:
+            return {"since": since, "limit_hours": limit, "ends_at": None, "soon": False}
+        ends = since + limit * 3600
+        if time.time() > ends + 600 and self.state != "signed_out":
+            # Still signed in well past the usual end: the session was renewed (a new sign-in between two checks) or the
+            # limit is longer. Its start is no longer known, so no time is shown until a whole session has been seen.
+            self.app.ledger.set_meta("autopilot:session_start_unknown", str(since))
+            self.log("", "", "session", "longer", f"Momentum is still signed in after {limit:.1f} hours: the session was renewed "
+                                                  "or lasts longer; the sign-out time is shown again after the next whole session")
+            return {"since": since, "limit_hours": limit, "ends_at": None, "soon": False}
+        return {"since": since, "limit_hours": limit, "ends_at": ends, "soon": time.time() >= ends - self.SESSION_WARNING}
+
+    def warn_session_end(self):
+        """Once per session, 15 minutes before Momentum's usual sign-out: an alert, so it never catches Alex mid-work."""
+        try:
+            forecast = self.session_forecast()
+            if not forecast["soon"] or self.app.ledger.get_meta("autopilot:end_warned") == str(forecast["since"]):
+                return
+            if time.time() > forecast["ends_at"]:
+                return  # too late to warn: the sign-out alert follows if it happened
+            zone = ZoneInfo(self.app.config["timezone"])
+            ends = datetime.fromtimestamp(forecast["ends_at"], zone).strftime("%I:%M %p %Z").lstrip("0")
+            self.app.ledger.set_meta("autopilot:end_warned", str(forecast["since"]))
+            self.log("", "", "session", "ending", f"Momentum usually signs out after {forecast['limit_hours']:.1f} hours: expected around {ends}")
+            self.alert("Momentum will sign you out soon",
+                       f"Momentum has ended sessions after about {forecast['limit_hours']:.1f} hours, so this one is expected to end "
+                       f"around {ends}. Finish what you are doing in the dashboard; when it signs you out, "
+                       f"{self.where_to_sign_in()[0].lower() + self.where_to_sign_in()[1:]}. Nothing is lost: queued leads wait.")
+        except Exception:
+            pass  # a warning must never stop Autopilot
 
     def keep_alive(self):
         self.answer_session_box()
@@ -341,7 +412,7 @@ class Autopilot:
             self.detail += "; Momentum session kept active"
         except Exception as exc:
             if self._signed_out(exc):
-                self.signed_out()
+                self.signed_out(str(exc))
                 self.state = "off" if not self.settings["enabled"] else "paused"
                 self.detail = ("Autopilot is off" if not self.settings["enabled"] else "Paused") + ": nothing is sent; Momentum is signed out"
 
@@ -354,34 +425,52 @@ class Autopilot:
             self.alert("Momentum is connected again", "Autopilot can reach Momentum again.")
             self.app.ledger.set_meta("autopilot:signout_alerted", "")
         self.signed_out_alerted, self.signed_out_since = False, None
+        now = time.time()
+        previous = float(self.app.ledger.get_meta("autopilot:last_good_read") or 0)
+        self.app.ledger.set_meta("autopilot:last_good_read", str(now))
         if self.session_since is None:
             # Kept across restarts of the tool: a restart does not end Momentum's session, so it is not a new one.
             kept = float(self.app.ledger.get_meta("autopilot:session_since") or 0)
             if kept:
                 self.session_since = kept
+                if previous and now - previous > self.SESSION_GAP:
+                    # The tool was not checking for a while: Momentum may have signed out and in again meanwhile, so this
+                    # session's start (and the sign-out time) are not known.
+                    self.app.ledger.set_meta("autopilot:session_start_unknown", str(kept))
             else:
-                self.session_since = time.time()
+                self.session_since = now
                 self.app.ledger.set_meta("autopilot:session_since", str(self.session_since))
                 self.log("", "", "session", "started", "Momentum is signed in")
+
+    SESSION_GAP = 30 * 60  # seconds without a good read: what happened to Momentum's session meanwhile is not known
 
     def where_to_sign_in(self):
         if getattr(self.app, "browser_host", None):
             return "Sign in again in the dashboard: Autopilot, Sign in to Momentum"
         return "Sign in to Momentum again in the Chrome window where Momentum Bridge runs, and leave that tab open"
 
-    def signed_out(self):
+    def signed_out(self, reason=""):
         """Momentum cannot be reached signed in. Alert once, and only when it lasts."""
         self.state, self.detail = "signed_out", f"Momentum is signed out. {self.where_to_sign_in()}; new leads wait in the queue."
         self.signed_out_since = self.signed_out_since or time.time()
         # The session counts as ended only when the sign-out lasts (as for the alert): a restart of the tool, the moment
-        # before Momentum Bridge reconnects, or one slow page is not the end of Momentum's session. Its length runs to
-        # the first failed read.
+        # before Momentum Bridge reconnects, or one slow page is not the end of Momentum's session. Nor is Chrome or Momentum
+        # Bridge being closed: Momentum's session may well go on. Its length runs to the last good read, and is only kept
+        # when the tool was checking all along (a tool closed for a day must not teach it a 24-hour limit).
         since = self.session_since or float(self.app.ledger.get_meta("autopilot:session_since") or 0) or None
-        if since is not None and time.time() - self.signed_out_since >= self.SIGN_IN_GRACE:
-            hours = (self.signed_out_since - since) / 3600
-            self.log("", "", "session", "ended", f"Momentum's session ended after {hours:.1f} hours")
-            self.app.ledger.set_meta("autopilot:last_session_hours", f"{hours:.1f}")
+        browser_gone = bool(re.search(r"browser is not connected|did not answer in time", reason or ""))
+        if since is not None and not browser_gone and time.time() - self.signed_out_since >= self.SIGN_IN_GRACE:
+            last_good = float(self.app.ledger.get_meta("autopilot:last_good_read") or 0) or since
+            unknown = self.app.ledger.get_meta("autopilot:session_start_unknown") == str(since)
+            if not unknown and self.signed_out_since - last_good <= self.SESSION_GAP and last_good >= since:
+                hours = (last_good - since) / 3600
+                self.log("", "", "session", "ended", f"Momentum's session ended after {hours:.1f} hours")
+                self.app.ledger.set_meta("autopilot:last_session_hours", f"{hours:.1f}")
+            else:
+                self.log("", "", "session", "ended", "Momentum's session ended (its length is not known: the tool was not "
+                                                    "checking all along, or the session was renewed)")
             self.app.ledger.set_meta("autopilot:session_since", "")
+            self.app.ledger.set_meta("autopilot:session_start_unknown", "")
             self.session_since = None
         if not self.signed_out_alerted and self.app.ledger.get_meta("autopilot:signout_alerted"):
             self.signed_out_alerted = True  # already told before the tool restarted: once per sign-out is enough
@@ -400,7 +489,9 @@ class Autopilot:
         app._enter_operation()
         app.autopilot_using = True
         try:
-            app.job = "Autopilot: reading the report"
+            ai_step = getattr(app, "ai_busy", False)  # the AI review shows its own progress: left as it is
+            if not ai_step:
+                app.job = "Autopilot: reading the report"
             with app.factory(self.crm_config(no_focus=True, no_close=True)) as crm:
                 try:
                     leads = crm.leads(light=True)
@@ -410,7 +501,7 @@ class Autopilot:
             self.rows = {k: {f: v.get(f) for f in ("id", "name", "last", "action", "created", "status")} for k, v in rows.items() if isinstance(v, dict)}
             return [{"id": str(x["id"]), "name": x.get("name") or str(x["id"])} for x in leads]
         finally:
-            if not app.busy:
+            if not app.busy and not getattr(app, "ai_busy", False):
                 app.job = "Ready"
             app.autopilot_using = False
             app.operation.release()
@@ -475,6 +566,7 @@ class Autopilot:
         for lead_id, name in queue:
             if self.quit.is_set() or self.paused or not self.settings["enabled"]:
                 return
+            self.warn_session_end()  # a long queue must not swallow the 15-minute warning
             if self.testing and not self.testing.get("done") and self.testing["lead_id"] == lead_id:
                 continue  # the one-lead test is working on it
             if live and not self.in_hours():
@@ -702,6 +794,7 @@ class Autopilot:
         return {"state": self.state, "detail": self.detail, "paused": self.paused, "baseline_done": self.baseline_done(),
                 "checks": list(reversed(self.checks)), "found": found, "testing": self.testing,
                 "session_since": self.session_since, "last_session_hours": self.app.ledger.get_meta("autopilot:last_session_hours"),
+                "session_end": self.session_forecast(),
                 "last_sync": self.last_sync, "next_sync": self.next_sync, "in_hours": self.in_hours(), "counts": self.counts(),
                 "settings": self.public_settings(), "log": log, "queue": queue, "choices": self.choices(),
                 "browser": {"connected": bridge["connected"], "account": bridge["account"], "outdated": bridge["outdated"]}}

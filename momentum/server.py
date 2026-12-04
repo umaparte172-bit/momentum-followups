@@ -136,17 +136,25 @@ def create_server(app, port=8765):
             if parsed.path in ("/api/results", "/api/export"):
                 rows = app.ledger.results(parse_qs(parsed.query).get("batch", [""])[0])
                 if parsed.path == "/api/results":
-                    rows = [{k: r.get(k) for k in ("id", "name", "email", "status", "detail")} for r in rows]
+                    rows = [{k: r.get(k) for k in ("id", "name", "email", "status", "detail", "ai_decision", "ai_reason", "edited", "subject", "body")
+                             if k not in ("subject", "body", "edited") or r.get("ai_decision")} for r in rows]
                 if parsed.path == "/api/results":
                     return self.reply(rows)
                 output = io.StringIO()
                 writer = csv.writer(output)
-                writer.writerow(["Lead", "Email", "Status", "Detail"])
+                ai_rows = any(r.get("ai_decision") for r in rows)
+                writer.writerow(["Lead", "Email", "Status", "Detail"] + (["AI decision", "AI reason", "Edited by you", "Subject", "Message"] if ai_rows else []))
                 def safe(value):
                     text = str(value or "")
                     return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
                 for row in rows:
-                    writer.writerow([safe(row.get(k)) for k in ("name", "email", "status", "detail")])
+                    extra = []
+                    if ai_rows:
+                        from .ai import LABELS
+                        decided = row.get("ai_decision")
+                        extra = [LABELS.get(decided, decided or ""), row.get("ai_reason"), ("yes" if row.get("edited") else "no") if decided else "",
+                                 row.get("subject") if decided else "", row.get("body") if decided else ""]
+                    writer.writerow([safe(v) for v in [row.get(k) for k in ("name", "email", "status", "detail")] + extra])
                 return self.reply(output.getvalue(), content_type="text/csv; charset=utf-8")
             self.reply({"error": "Not found"}, 404)
 
@@ -174,7 +182,24 @@ def create_server(app, port=8765):
                 elif path == "/api/preview":
                     result = app.preview(owner, data.get("ids"), data.get("template"), data.get("channel") or "email", data.get("call"), False, data.get("custom"))
                 elif path == "/api/preview-start":
-                    result = app.start_preview(owner, data.get("ids"), data.get("template"), data.get("channel") or "email", data.get("call"), data.get("quick") is True, data.get("custom"))
+                    result = app.start_preview(owner, data.get("ids"), data.get("template"), data.get("channel") or "email", data.get("call"), data.get("quick") is True, data.get("custom"),
+                                               data.get("ai_review") is True)
+                elif path == "/api/ai-approve":
+                    result = app.ai_approve(owner, data)
+                elif path == "/api/ai-settings":
+                    result = app.ai_settings_view()
+                elif path == "/api/ai-save":
+                    from .ai import AIUnavailable
+                    try:
+                        result = app.ai_save(data)
+                    except AIUnavailable as exc:  # the new key was not kept: the platform's answer says why
+                        raise ValueError(str(exc)) from exc
+                elif path == "/api/ai-test":
+                    from .ai import AIUnavailable
+                    try:
+                        result = app.ai_test()
+                    except AIUnavailable as exc:
+                        raise ValueError(str(exc)) from exc
                 elif path == "/api/my-templates":
                     result = {"templates": app.my_templates()}
                 elif path == "/api/save-template":

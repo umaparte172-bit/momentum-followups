@@ -23,7 +23,7 @@ def test_responsive_layout_search_and_preview(tmp_path):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"http://127.0.0.1:{server.server_port}")
             page.get_by_role("button", name="Sync report", exact=True).click()
-            expect(page.locator(".lead")).to_have_count(30)
+            expect(page.locator(".lead")).to_have_count(35)  # 30 demo leads and the 5 AI review demo customers
             page.locator(".lead").nth(0).check()
             page.locator(".lead").nth(1).check()
             page.locator("#preview").click()

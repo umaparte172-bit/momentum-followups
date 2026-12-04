@@ -95,7 +95,7 @@ class MomentumBridge(MomentumUDC):
             raise
         self._last_history = raw["history"]
         return dict(email=(raw["email"] or "").strip(), opt_out=raw["optOut"], assigned=last_first_to_name(raw["assigned"]) if raw["assigned"] else None,
-                    name=raw.get("name", ""), history=raw["history"], phones=raw.get("phones", []),
+                    name=raw.get("name", ""), history=raw["history"], phones=raw.get("phones", []), fields=raw.get("fields") or {},
                     first_name=raw.get("firstName") or "", last_name=raw.get("lastName") or "", scheduled=raw.get("scheduled") or [])
 
     # --- composer ---------------------------------------------------------------------------
@@ -219,7 +219,7 @@ class MomentumBridge(MomentumUDC):
 
     def _custom(self, lead):
         """A custom message for this person, placeholders filled in; None when a saved Momentum template is used."""
-        custom = self.config.get("custom")
+        custom = self._custom_message(lead["id"])
         if not custom:
             return None
         account = self.config["account_name"]
